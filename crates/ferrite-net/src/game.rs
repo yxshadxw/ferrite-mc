@@ -131,6 +131,20 @@ pub enum ServerboundPlay {
 /// existing world is the seed stored on disk rather than the requested one.
 pub type RuntimeWorldCreateResult = Result<(Uuid, String, [i32; 3], i64, String), String>;
 
+/// How many packets of one connection wait for the world loop at most. A normal client sends
+/// about 45 a second; the connection is not read further until there is room again.
+pub const MAX_WAITING_INPUT: usize = 512;
+
+/// A place in the queue of the world loop; dropping it makes room for the next packet of that
+/// connection. The default takes none, for what the server sends itself.
+#[derive(Debug, Default)]
+pub struct Place(#[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePermit>);
+impl From<tokio::sync::OwnedSemaphorePermit> for Place {
+    fn from(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self(Some(permit))
+    }
+}
+
 pub enum GameMessage {
     Joined {
         session: u64,
@@ -157,6 +171,8 @@ pub enum GameMessage {
         session: u64,
         uuid: Uuid,
         packet: ServerboundPlay,
+        /// Given back when the world loop has taken the packet.
+        place: Place,
     },
     Left {
         session: u64,

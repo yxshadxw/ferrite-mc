@@ -339,7 +339,11 @@ fn decode_mutf8_str(buf: &mut &[u8]) -> Result<String, DecodeError> {
     String::from_utf16(&units).map_err(|_| DecodeError::Invalid("invalid modified UTF-8"))
 }
 
-fn skip_nbt_payload(tag: u8, buf: &mut &[u8]) -> Result<(), DecodeError> {
+/// `depth` counts the lists and compounds around the tag; vanilla allows 512.
+fn skip_nbt_payload(tag: u8, buf: &mut &[u8], depth: usize) -> Result<(), DecodeError> {
+    if depth > 512 {
+        return Err(DecodeError::Invalid("NBT is nested too deeply"));
+    }
     match tag {
         0 => Ok(()),
         1 => {
@@ -371,8 +375,12 @@ fn skip_nbt_payload(tag: u8, buf: &mut &[u8]) -> Result<(), DecodeError> {
         9 => {
             let elem = u8::decode(buf)?;
             let n = i32::decode(buf)?.max(0) as usize;
+            // Elements without a type would take no bytes.
+            if elem == 0 && n > 0 {
+                return Err(DecodeError::Invalid("NBT list without a type"));
+            }
             for _ in 0..n {
-                skip_nbt_payload(elem, buf)?;
+                skip_nbt_payload(elem, buf, depth + 1)?;
             }
             Ok(())
         }
@@ -382,7 +390,7 @@ fn skip_nbt_payload(tag: u8, buf: &mut &[u8]) -> Result<(), DecodeError> {
                 return Ok(());
             }
             let _ = decode_mutf8_str(buf)?;
-            skip_nbt_payload(child, buf)?;
+            skip_nbt_payload(child, buf, depth + 1)?;
         },
         11 => {
             let n = i32::decode(buf)?.max(0) as usize;
@@ -607,7 +615,7 @@ impl Decode for PlainText {
                         _ => {}
                     }
                 } else {
-                    skip_nbt_payload(child, buf)?;
+                    skip_nbt_payload(child, buf, 1)?;
                 }
             }
             let rendered = text.or(fallback).or(translate).unwrap_or_default();
@@ -620,6 +628,20 @@ impl Decode for PlainText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// List elements without a type take no bytes, so their count is not bounded by the input.
+    #[test]
+    fn lists_of_nothing_and_endless_nesting_are_refused() {
+        let member = |payload: &[u8]| {
+            let mut bytes = vec![10, 9, 0, 1, b'x'];
+            bytes.extend_from_slice(payload);
+            bytes.push(0);
+            PlainText::decode(&mut bytes.as_slice())
+        };
+        assert!(member(&[0, 0, 0, 0, 0]).is_ok());
+        assert!(member(&[0, 0x7f, 0xff, 0xff, 0xff]).is_err());
+        assert!(member(&[9, 0, 0, 0, 1].repeat(100_000)).is_err());
+    }
 
     #[test]
     fn translatable_nests_component_arguments() {

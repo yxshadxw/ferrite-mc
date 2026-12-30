@@ -22,6 +22,14 @@ const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 fn configure_allocator() {
     // SAFETY: called first in `main`, before any other thread reads or writes mimalloc options.
     unsafe { libmimalloc_sys::mi_option_set_default(MI_OPTION_PURGE_DELAY, 0) }
+    // mimalloc asks Linux for 2 MiB pages, and Linux fills the parts that were given back when it
+    // makes such a page again. That kept a third more memory resident, and more every hour.
+    // `MIMALLOC_ALLOW_THP=1` allows the large pages again.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MIMALLOC_ALLOW_THP").is_none_or(|allow| allow == "0") {
+        // SAFETY: takes no pointers; it only sets a flag of this process.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,7 +167,8 @@ enum RateLimitAction {
 /// The `[rate-limits]` table: a token bucket per connection for chat and another for commands.
 /// A bucket holds `*-burst` messages and refills `*-per-second` of them each second. The
 /// defaults are vanilla's spam threshold (10 messages, one more per second). A burst of 0
-/// switches that bucket off, and `enabled = false` switches both off.
+/// switches that bucket off, and `enabled = false` switches all of them off. `packet-*` counts
+/// packets of any kind and `byte-*` their size; going above those always disconnects.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 struct RateLimitSettings {
@@ -168,17 +177,30 @@ struct RateLimitSettings {
     chat_per_second: f64,
     command_burst: u32,
     command_per_second: f64,
+    packet_burst: u32,
+    packet_per_second: f64,
+    byte_burst: u32,
+    byte_per_second: f64,
     action: RateLimitAction,
 }
 impl Default for RateLimitSettings {
     fn default() -> Self {
-        let vanilla = ferrite_net::rate_limit::BucketConfig::VANILLA;
+        use ferrite_net::rate_limit::BucketConfig;
+        let (vanilla, packets, bytes) = (
+            BucketConfig::VANILLA,
+            BucketConfig::PACKETS,
+            BucketConfig::BYTES,
+        );
         Self {
             enabled: true,
             chat_burst: vanilla.burst,
             chat_per_second: vanilla.per_second,
             command_burst: vanilla.burst,
             command_per_second: vanilla.per_second,
+            packet_burst: packets.burst,
+            packet_per_second: packets.per_second,
+            byte_burst: bytes.burst,
+            byte_per_second: bytes.per_second,
             action: RateLimitAction::Kick,
         }
     }
@@ -206,6 +228,12 @@ impl RateLimitSettings {
                 self.command_burst,
                 self.command_per_second,
             )?,
+            packets: bucket(
+                "packet-per-second",
+                self.packet_burst,
+                self.packet_per_second,
+            )?,
+            bytes: bucket("byte-per-second", self.byte_burst, self.byte_per_second)?,
             action: match self.action {
                 RateLimitAction::Kick => LimitAction::Kick,
                 RateLimitAction::Drop => LimitAction::Drop,
@@ -468,6 +496,11 @@ chat-per-second = 1.0
 command-burst = 10
 command-per-second = 1.0
 action = "kick"
+# Packets of any kind and their size in bytes; a connection above either is always closed.
+packet-burst = 3500
+packet-per-second = 500.0
+byte-burst = 16777216
+byte-per-second = 4194304.0
 
 # Plugin host (Plugin B). Off by default: no embedded JVM starts and the plugins directory is
 # not read. Build the jars with `cd java && ./gradlew :ferrite-api-impl:jar :ferrite-nms:jar :ferrite-host:jar` before enabling.
@@ -1024,6 +1057,7 @@ async fn run_server(
     if startup_cancelled(&cancelled) {
         return Ok(());
     }
+    game::region_panic::record_causes();
     let (config, _created) = load_config()?;
     let (rcon_tx, mut rcon_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, std::sync::mpsc::Sender<String>)>();
@@ -1538,6 +1572,7 @@ async fn run_server(
         threads: effective_threads,
         lighting_pool: launch.lighting_pool.unwrap_or(config.lighting_pool),
         prepare_spawn: true,
+        crash_reports: Some("crash-reports".into()),
         shared_compression: Some((
             shared_threshold,
             network.compression_level,
@@ -2076,6 +2111,18 @@ mod tests {
         // SAFETY: reading an option; only `configure_allocator` writes this one.
         let delay = unsafe { libmimalloc_sys::mi_option_get(super::MI_OPTION_PURGE_DELAY) };
         assert_eq!(delay, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_pages_do_not_fill_freed_memory_again() {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
+            return;
+        }
+        super::configure_allocator();
+        // SAFETY: only reads a flag of this process.
+        let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+        assert_eq!(off, 1);
     }
 
     use super::*;

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -912,6 +912,9 @@ pub struct DynamicPluginManager {
     watch_dir: Mutex<Option<PathBuf>>,
     staging_dir: PathBuf,
     plugins: Mutex<Vec<DynamicPluginInstance>>,
+    /// How many loaded plugins watch packets, by direction (in, out). Every packet asks, and
+    /// the plugin lock is shared by all connections and regions.
+    packet_hooks: [AtomicUsize; 2],
 }
 
 impl Default for DynamicPluginManager {
@@ -929,6 +932,7 @@ impl DynamicPluginManager {
             watch_dir: Mutex::new(None),
             staging_dir,
             plugins: Mutex::new(Vec::new()),
+            packet_hooks: Default::default(),
         }
     }
 
@@ -1053,6 +1057,7 @@ impl DynamicPluginManager {
             abi_v2 = vtable_v2.is_some(),
             "loaded dynamic native plugin"
         );
+        self.count_packet_hooks(vtable_v2.as_ref(), true);
         self.plugins
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1097,6 +1102,7 @@ impl DynamicPluginManager {
                 .map(|idx| guard.remove(idx))
         };
         if let Some(removed) = removed {
+            self.count_packet_hooks(removed.vtable_v2.as_ref(), false);
             let plugin_name = removed.meta.name.clone();
             drop(removed);
             tracing::info!(plugin = %plugin_name, "unloaded dynamic native plugin");
@@ -1254,6 +1260,7 @@ impl DynamicPluginManager {
             version,
             path: PathBuf::from("<static>"),
         };
+        self.count_packet_hooks(vtable_v2.as_ref(), true);
         self.plugins
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1634,16 +1641,29 @@ impl DynamicPluginManager {
         true
     }
 
-    /// Whether any loaded plugin registered an `on_packet_inbound` hook. The scan is a few
-    /// pointer checks under the plugin lock, far cheaper than encoding a packet to hand over.
+    fn count_packet_hooks(&self, vtable: Option<&FerritePluginVTableV2>, loaded: bool) {
+        let Some(vtable) = vtable else { return };
+        let hooks = [
+            vtable.on_packet_inbound.is_some(),
+            vtable.on_packet_outbound.is_some(),
+        ];
+        for (count, _) in self.packet_hooks.iter().zip(hooks).filter(|(_, has)| *has) {
+            if loaded {
+                count.fetch_add(1, Ordering::Release);
+            } else {
+                count.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// Whether any loaded plugin registered an `on_packet_inbound` hook.
     pub fn has_inbound_packet_listeners(&self) -> bool {
-        let guard = self.plugins.lock().unwrap_or_else(|p| p.into_inner());
-        guard.iter().any(|plugin| {
-            plugin
-                .vtable_v2
-                .as_ref()
-                .is_some_and(|v2| v2.on_packet_inbound.is_some())
-        })
+        self.packet_hooks[0].load(Ordering::Acquire) > 0
+    }
+
+    /// Whether any loaded plugin registered an `on_packet_outbound` hook.
+    pub fn has_outbound_packet_listeners(&self) -> bool {
+        self.packet_hooks[1].load(Ordering::Acquire) > 0
     }
 
     /// Dispatches inbound play packet to C-ABI v2 plugins; returns `false` to drop.
@@ -2326,6 +2346,8 @@ pub extern "C" fn ferrite_plugin_entry() -> *const FerritePluginVTable {{
         assert!(!manager.dispatch_packet_inbound(Uuid::nil(), 7, &[1, 2, 3]));
         assert!(manager.dispatch_packet_outbound(Uuid::nil(), 8, &[0]));
         assert!(!manager.dispatch_packet_outbound(Uuid::nil(), 9, &[0]));
+        assert!(manager.has_inbound_packet_listeners());
+        assert!(manager.has_outbound_packet_listeners());
         assert!(manager.dispatch_mob_spawn(10, 64, 10));
         assert!(!manager.dispatch_mob_spawn(-5, 64, 10));
         assert!(manager.dispatch_fire_spread(0, 64, 0));
@@ -2347,6 +2369,9 @@ pub extern "C" fn ferrite_plugin_entry() -> *const FerritePluginVTable {{
         ] {
             assert!(info.hooks.contains(&expected), "missing hook {expected}");
         }
+        assert!(manager.unload_by_name("v2_ext"));
+        assert!(!manager.has_inbound_packet_listeners());
+        assert!(!manager.has_outbound_packet_listeners());
 
         struct StateBridge {
             health: StdMutex<Vec<(Uuid, f64)>>,

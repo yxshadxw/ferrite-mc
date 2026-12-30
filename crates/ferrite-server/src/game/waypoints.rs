@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::fx::{FxMap, FxSet};
+use ferrite_net::game::Outbound;
 use ferrite_protocol::packets::play::{TrackedWaypoint, WaypointData};
-use ferrite_protocol::{Encode, Packet, VarInt};
+use ferrite_protocol::{Encode, FrameEncoder, Packet, VarInt};
 use uuid::Uuid;
 
 use super::commands::OnlinePlayer;
@@ -18,18 +19,32 @@ use super::commands_more::WaypointStyle;
 const FAR: f64 = 332.0;
 /// Vanilla re-sends an azimuth only after it moved by half a degree.
 const AZIMUTH_STEP: f32 = 0.008_726_646;
+/// `cos²` of 98% of [`AZIMUTH_STEP`]: a direction closer than that cannot need a new azimuth.
+const AZIMUTH_KEEP_COS_SQ: f64 = 0.999_926_863_1;
 const DEFAULT_STYLE: &str = "minecraft:default";
 
-#[derive(Debug, Clone)]
+/// What a receiver was last told about one source, in 12 bytes: there is one per pair of players,
+/// so at 2,000 players four million of them are held and walked.
+///
+/// The position itself is not stored. A source numbers each block, chunk and look it had (see
+/// [`PrevSource`]), and a pair is brought up to date at every sync, so equal numbers mean the
+/// receiver already has the current value.
+#[derive(Debug, Clone, Copy, Default)]
 struct Sent {
-    data: WaypointData,
-    style: Cow<'static, str>,
-    color: Option<u32>,
-    /// Receiver-minus-source direction at the sync that sent `data` when it is an azimuth.
-    /// It lets the next sync test the half-degree threshold with a dot product instead of
+    /// Look number `<< 2 |` one of the `KIND_` values; 0 when nothing is tracked.
+    tag: u32,
+    /// The block or chunk number, or the bits of the azimuth.
+    value: u32,
+    /// Receiver-minus-source direction at the sync that sent an azimuth, scaled to `i16`. It
+    /// lets the next sync test the half-degree threshold with a dot product instead of
     /// recomputing `atan2` for every far pair.
-    az_dir: [f32; 2],
+    az_dir: [i16; 2],
 }
+
+const KIND_MASK: u32 = 3;
+const KIND_POSITION: u32 = 1;
+const KIND_CHUNK: u32 = 2;
+const KIND_AZIMUTH: u32 = 3;
 
 /// Snapshot of a source/receiver from the previous sync. When both snapshots match and belong
 /// to the immediately preceding sync, every pair between them is unchanged and the pair loop
@@ -41,6 +56,10 @@ struct PrevSource {
     transmit: Option<f64>,
     style: Cow<'static, str>,
     color: Option<u32>,
+    block: [i32; 3],
+    look_rev: u32,
+    block_rev: u32,
+    chunk_rev: u32,
     frames: Arc<SourceFrames>,
 }
 
@@ -56,6 +75,8 @@ struct PrevReceiver {
 
 struct ReceiverInfo {
     uuid: Uuid,
+    /// The receiver's own slot as a source, which it is never told about.
+    own_slot: Option<usize>,
     pos: [f64; 3],
     dimension: super::Dimension,
     view: i32,
@@ -63,12 +84,6 @@ struct ReceiverInfo {
     spectator: bool,
     receive_range: f64,
     unchanged: bool,
-}
-
-impl PartialEq for Sent {
-    fn eq(&self, other: &Self) -> bool {
-        self.data == other.data && self.style == other.style && self.color == other.color
-    }
 }
 
 struct Source {
@@ -85,6 +100,9 @@ struct Source {
     frames: Option<Arc<SourceFrames>>,
     /// Dense index of this source in every receiver's `sent` vector; assigned per sync.
     slot: usize,
+    look_rev: u32,
+    block_rev: u32,
+    chunk_rev: u32,
     /// The source's position, range, dimension and style did not change since the last sync.
     unchanged: bool,
 }
@@ -134,6 +152,9 @@ impl Source {
             color,
             frames: None,
             slot: 0,
+            look_rev: 0,
+            block_rev: 0,
+            chunk_rev: 0,
             unchanged: false,
         }
     }
@@ -141,7 +162,7 @@ impl Source {
 
 pub struct Locator {
     /// Per receiver, what it was last told about each source, indexed by the source's slot.
-    sent: [FxMap<Uuid, Vec<Option<Sent>>>; LOCATOR_SHARDS],
+    sent: [FxMap<Uuid, Vec<Sent>>; LOCATOR_SHARDS],
     /// Stable dense slot per source uuid, reused after the source goes away.
     slots: FxMap<Uuid, usize>,
     free_slots: Vec<usize>,
@@ -159,6 +180,9 @@ pub struct Locator {
     prev_sources: FxMap<Uuid, PrevSource>,
     prev_receivers: FxMap<Uuid, PrevReceiver>,
     sync_epoch: u64,
+    /// Numbers looks, blocks and chunks of sources. It may wrap: a pair only ever compares
+    /// against the number of the sync before.
+    next_rev: u32,
 }
 
 /// Players the locator bar hides: wearing a carved pumpkin or a mob head, sneaking (vanilla's
@@ -210,6 +234,33 @@ pub fn player_ranges(
         value("waypoint_transmit_range", hidden),
         value("waypoint_receive_range", false),
     )
+}
+
+/// [`player_ranges`] of everyone online. Few players have a changed range, so the rest share the
+/// two default results; this runs every tick under the game state lock.
+pub fn all_player_ranges<'a>(
+    attributes: &BTreeMap<(Uuid, String), super::attributes::Stored>,
+    online: impl Iterator<Item = &'a Uuid>,
+    hidden: &std::collections::BTreeSet<Uuid>,
+) -> HashMap<Uuid, (f64, f64)> {
+    let changed: FxSet<Uuid> = attributes
+        .keys()
+        .filter(|(_, path)| path.starts_with("waypoint_"))
+        .map(|(uuid, _)| *uuid)
+        .collect();
+    let none = BTreeMap::new();
+    let defaults = [false, true].map(|hide| player_ranges(&none, Uuid::nil(), hide));
+    online
+        .map(|uuid| {
+            let hide = hidden.contains(uuid);
+            let ranges = if changed.contains(uuid) {
+                player_ranges(attributes, *uuid, hide)
+            } else {
+                defaults[usize::from(hide)]
+            };
+            (*uuid, ranges)
+        })
+        .collect()
 }
 
 /// A transmitter that is not a player: a mob (or any living entity) whose
@@ -286,36 +337,6 @@ fn azimuth(receiver: [f64; 3], source: [f64; 3]) -> f32 {
     f64::atan2(dx, -dz) as f32
 }
 
-#[allow(dead_code)]
-fn desired(
-    receiver: &OnlinePlayer,
-    receiver_home: [i32; 2],
-    source: &Source,
-    range: f64,
-) -> Option<WaypointData> {
-    if receiver.dimension != source.dimension {
-        return None;
-    }
-    let dx = receiver.pos[0] - source.pos[0];
-    let dy = receiver.pos[1] - source.pos[1];
-    let dz = receiver.pos[2] - source.pos[2];
-    let dist_sq = dx * dx + dy * dy + dz * dz;
-    // `doesSourceIgnoreReceiver`: ignored once the distance reaches the range.
-    if dist_sq >= range * range {
-        return None;
-    }
-    if dist_sq > FAR * FAR {
-        return Some(WaypointData::Azimuth(azimuth(receiver.pos, source.pos)));
-    }
-    if (source.chunk[0] - receiver_home[0]).abs() <= receiver.view
-        && (source.chunk[1] - receiver_home[1]).abs() <= receiver.view
-    {
-        Some(WaypointData::Position(source.block))
-    } else {
-        Some(WaypointData::Chunk(source.chunk))
-    }
-}
-
 fn frame_with(packet: &TrackedWaypoint) -> Arc<[u8]> {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -366,54 +387,84 @@ fn frame_tracked(operation: i32, header: &[u8], data: &WaypointData) -> Arc<[u8]
     })
 }
 
-/// Frames that depend only on the source, encoded once per sync and shared by every receiver.
+/// Frames that depend only on the source, encoded when it moves to another block and shared by
+/// every receiver.
 struct SourceFrames {
-    position: [Arc<[u8]>; 2],
-    chunk: [Arc<[u8]>; 2],
+    /// Indexed by `KIND_POSITION - 1` / `KIND_CHUNK - 1`, then track (0) or update (1).
+    placed: [[Arc<[u8]>; 2]; 2],
     removal: Arc<[u8]>,
 }
 
+/// Packet bodies as they are, or wire frames when every connection shares one encoder.
+fn finish(encoder: Option<&FrameEncoder>, body: Arc<[u8]>) -> Arc<[u8]> {
+    match encoder {
+        Some(encoder) => encoder.encode_to_arc(&body),
+        None => body,
+    }
+}
+
+fn removal_frame(encoder: Option<&FrameEncoder>, uuid: Uuid) -> Arc<[u8]> {
+    finish(
+        encoder,
+        frame_with(&TrackedWaypoint {
+            operation: VarInt(1),
+            uuid,
+            style: DEFAULT_STYLE.to_owned(),
+            color: None,
+            data: WaypointData::Empty,
+        }),
+    )
+}
+
 impl SourceFrames {
-    fn new(source: &Source) -> Self {
+    fn new(source: &Source, encoder: Option<&FrameEncoder>) -> Self {
         let header = source_header(source.uuid, &source.style, source.color);
-        let position = WaypointData::Position(source.block);
-        let chunk = WaypointData::Chunk(source.chunk);
+        let frames = |data: WaypointData| {
+            [0, 2].map(|operation| finish(encoder, frame_tracked(operation, &header, &data)))
+        };
         Self {
-            position: [
-                frame_tracked(0, &header, &position),
-                frame_tracked(2, &header, &position),
+            placed: [
+                frames(WaypointData::Position(source.block)),
+                frames(WaypointData::Chunk(source.chunk)),
             ],
-            chunk: [
-                frame_tracked(0, &header, &chunk),
-                frame_tracked(2, &header, &chunk),
-            ],
-            removal: frame_with(&TrackedWaypoint {
-                operation: VarInt(1),
-                uuid: source.uuid,
-                style: DEFAULT_STYLE.to_owned(),
-                color: None,
-                data: WaypointData::Empty,
-            }),
+            removal: removal_frame(encoder, source.uuid),
+        }
+    }
+}
+
+/// The packets of one receiver, gathered so that they are queued with one send.
+enum Packets {
+    /// Packet bodies, for connections that encode on their own.
+    Bodies(Vec<Arc<[u8]>>),
+    /// Consecutive wire frames.
+    Framed(Vec<u8>),
+}
+
+impl Packets {
+    fn push(&mut self, frame: &Arc<[u8]>) {
+        match self {
+            Self::Bodies(bodies) => bodies.push(Arc::clone(frame)),
+            Self::Framed(bytes) => bytes.extend_from_slice(frame),
         }
     }
 
-    fn frame(&self, op: i32, data: &WaypointData) -> Option<Arc<[u8]>> {
-        let idx = match op {
-            0 => 0,
-            2 => 1,
-            _ => return None,
-        };
-        match data {
-            WaypointData::Position(_) => Some(self.position[idx].clone()),
-            WaypointData::Chunk(_) => Some(self.chunk[idx].clone()),
+    /// Hands the gathered packets over, leaving `self` empty with its buffer.
+    fn take(&mut self) -> Option<Outbound> {
+        match self {
+            Self::Bodies(bodies) if !bodies.is_empty() => {
+                Some(Outbound::Batch(std::mem::take(bodies)))
+            }
+            Self::Framed(bytes) if !bytes.is_empty() => {
+                let framed = Outbound::SharedFramedBytes(Arc::from(bytes.as_slice()));
+                bytes.clear();
+                Some(framed)
+            }
             _ => None,
         }
     }
 }
 
-/// Receivers are sharded by UUID. Each shard owns its `sent` map, so the O(players²) pair loop
-/// takes no locks; below 512 players the shards sync in parallel, above that the packet burst
-/// dominates and the shards run on the locator thread.
+/// Receivers are sharded by UUID, which keeps each `sent` map small.
 const LOCATOR_SHARDS: usize = 4;
 
 /// Ticks between locator syncs. Mid-sized servers cap the bar at 10 Hz to bound its O(players²)
@@ -421,17 +472,6 @@ const LOCATOR_SHARDS: usize = 4;
 /// changed-packet burst without reducing the bandwidth the writers must drain.
 pub fn update_interval(players: usize) -> u64 {
     if (256..512).contains(&players) { 2 } else { 1 }
-}
-
-/// Groups sender-ordered locator packets by their receiver, preserving each receiver's order.
-pub fn group_by_receiver(
-    packets: impl IntoIterator<Item = (Uuid, Arc<[u8]>)>,
-) -> FxMap<Uuid, Vec<Arc<[u8]>>> {
-    let mut batches: FxMap<Uuid, Vec<Arc<[u8]>>> = FxMap::default();
-    for (receiver, bytes) in packets {
-        batches.entry(receiver).or_default().push(bytes);
-    }
-    batches
 }
 
 fn shard_of(uuid: Uuid) -> usize {
@@ -455,19 +495,49 @@ impl Default for Locator {
             prev_sources: FxMap::default(),
             prev_receivers: FxMap::default(),
             sync_epoch: 0,
+            next_rev: 0,
         }
     }
 }
 
 impl Locator {
-    /// Brings every receiver in line with the players around it; returns the packets to send.
-    pub fn sync(
+    /// [`Self::sync_with`] returning every packet body with its receiver.
+    #[cfg(test)]
+    fn sync(
         &mut self,
         online: &HashMap<Uuid, OnlinePlayer>,
         styles: &BTreeMap<Uuid, WaypointStyle>,
         spectators: &std::collections::BTreeSet<Uuid>,
         extra: &[Extra],
     ) -> Vec<(Uuid, Arc<[u8]>)> {
+        let mut out = Vec::new();
+        self.sync_with(
+            online,
+            styles,
+            spectators,
+            extra,
+            None,
+            &mut |receiver, message| {
+                let Outbound::Batch(bodies) = message else {
+                    panic!("without an encoder the locator sends bodies");
+                };
+                out.extend(bodies.into_iter().map(|body| (receiver, body)));
+            },
+        );
+        out
+    }
+
+    /// Brings every receiver in line with the players around it. `emit` gets at most one message
+    /// per receiver: packet bodies, or wire frames when all connections share `encoder`.
+    pub fn sync_with(
+        &mut self,
+        online: &HashMap<Uuid, OnlinePlayer>,
+        styles: &BTreeMap<Uuid, WaypointStyle>,
+        spectators: &std::collections::BTreeSet<Uuid>,
+        extra: &[Extra],
+        encoder: Option<&FrameEncoder>,
+        emit: &mut dyn FnMut(Uuid, Outbound),
+    ) {
         self.sources_buf.clear();
         if !self.disabled {
             self.sources_buf.extend(
@@ -535,22 +605,40 @@ impl Locator {
                     slot
                 }
             };
-            let frames = match prev_sources.get(&source.uuid) {
-                Some(prev)
-                    if prev.epoch.wrapping_add(1) == epoch
-                        && prev.pos == source.pos
-                        && prev.dimension == source.dimension
-                        && prev.transmit == source.transmit
-                        && prev.style == source.style
-                        && prev.color == source.color =>
-                {
-                    source.unchanged = true;
-                    Arc::clone(&prev.frames)
+            let mut number = || {
+                self.next_rev = self.next_rev.wrapping_add(1);
+                self.next_rev
+            };
+            let prev = prev_sources
+                .get(&source.uuid)
+                .filter(|prev| prev.epoch.wrapping_add(1) == epoch);
+            let same_look =
+                prev.is_some_and(|p| p.style == source.style && p.color == source.color);
+            let same_block = prev.is_some_and(|p| p.block == source.block);
+            source.unchanged = same_look
+                && prev.is_some_and(|p| {
+                    p.pos == source.pos
+                        && p.dimension == source.dimension
+                        && p.transmit == source.transmit
+                });
+            source.look_rev = match prev {
+                Some(prev) if same_look => prev.look_rev,
+                // Two bits of the tag hold the kind.
+                _ => number() & (u32::MAX >> 2),
+            };
+            source.block_rev = match prev {
+                Some(prev) if same_block => prev.block_rev,
+                _ => number(),
+            };
+            source.chunk_rev = match prev {
+                Some(prev) if [prev.block[0] >> 4, prev.block[2] >> 4] == source.chunk => {
+                    prev.chunk_rev
                 }
-                _ => {
-                    source.unchanged = false;
-                    Arc::new(SourceFrames::new(source))
-                }
+                _ => number(),
+            };
+            let frames = match prev {
+                Some(prev) if same_look && same_block => Arc::clone(&prev.frames),
+                _ => Arc::new(SourceFrames::new(source, encoder)),
             };
             prev_sources.insert(
                 source.uuid,
@@ -561,6 +649,10 @@ impl Locator {
                     transmit: source.transmit,
                     style: source.style.clone(),
                     color: source.color,
+                    block: source.block,
+                    look_rev: source.look_rev,
+                    block_rev: source.block_rev,
+                    chunk_rev: source.chunk_rev,
                     frames: Arc::clone(&frames),
                 },
             );
@@ -605,6 +697,7 @@ impl Locator {
             );
             self.receivers_buf[shard].push(ReceiverInfo {
                 uuid: *rid,
+                own_slot: self.slots.get(rid).copied(),
                 pos,
                 dimension,
                 view,
@@ -621,201 +714,197 @@ impl Locator {
         // One removal frame per dead source, shared by every receiver that tracked it.
         let dead: Vec<(usize, Arc<[u8]>)> = dead_sources
             .iter()
-            .map(|&(uuid, slot)| {
-                (
-                    slot,
-                    frame_with(&TrackedWaypoint {
-                        operation: VarInt(1),
-                        uuid,
-                        style: DEFAULT_STYLE.to_owned(),
-                        color: None,
-                        data: WaypointData::Empty,
-                    }),
-                )
+            .map(|&(uuid, slot)| (slot, removal_frame(encoder, uuid)))
+            .collect();
+        let points: Vec<SourcePoint> = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| SourcePoint {
+                pos: source.pos,
+                chunk: source.chunk,
+                dimension: source.dimension,
+                range: source.transmit.unwrap_or(f64::INFINITY),
+                index: index as u32,
+                slot: source.slot as u32,
+                look: source.look_rev << 2,
+                block_rev: source.block_rev,
+                chunk_rev: source.chunk_rev,
             })
             .collect();
-        let mut out = Vec::new();
+        // A receiver that did not change has nothing new to learn from a source that did not
+        // either: it only looks at these.
+        let changed: Vec<SourcePoint> = points
+            .iter()
+            .filter(|point| !sources[point.index as usize].unchanged)
+            .cloned()
+            .collect();
+        let mut packets = match encoder {
+            Some(_) => Packets::Framed(Vec::new()),
+            None => Packets::Bodies(Vec::new()),
+        };
         for (shard_index, shard) in self.sent.iter_mut().enumerate() {
-            sync_shard(
-                shard,
-                &self.receivers_buf[shard_index],
-                online,
-                sources,
-                &dead,
-                slot_count,
-                &mut out,
-            );
+            // Drop offline receivers in O(receivers), not O(players^2). Always: a receiver that
+            // left and a new one that joined in the same shard leave the sizes equal, and a stale
+            // vector would be read against slots that now belong to other sources.
+            shard.retain(|rid, _| online.contains_key(rid));
+            for receiver in &self.receivers_buf[shard_index] {
+                let told = shard.entry(receiver.uuid).or_default();
+                if told.len() < slot_count {
+                    told.resize(slot_count, Sent::default());
+                }
+                for (slot, frame) in &dead {
+                    if std::mem::take(&mut told[*slot]).tag != 0 {
+                        packets.push(frame);
+                    }
+                }
+                let points = if receiver.unchanged {
+                    &changed
+                } else {
+                    &points
+                };
+                for point in points {
+                    if receiver.own_slot != Some(point.slot as usize) {
+                        let told = &mut told[point.slot as usize];
+                        sync_pair(receiver, point, told, sources, encoder, &mut packets);
+                    }
+                }
+                if let Some(message) = packets.take() {
+                    emit(receiver.uuid, message);
+                }
+            }
         }
         for &(uuid, slot) in &self.dead_sources_buf {
             self.slots.remove(&uuid);
             self.free_slots.push(slot);
         }
-        out
     }
+}
+
+/// The part of a [`Source`] the pair loop reads, kept small so that walking all sources for
+/// every receiver stays in the cache.
+#[derive(Clone)]
+struct SourcePoint {
+    pos: [f64; 3],
+    range: f64,
+    chunk: [i32; 2],
+    dimension: super::Dimension,
+    index: u32,
+    slot: u32,
+    look: u32,
+    block_rev: u32,
+    chunk_rev: u32,
 }
 
 #[inline]
-fn desired_info(
+fn sync_pair(
     receiver: &ReceiverInfo,
-    source: &Source,
-    range: f64,
-    old: Option<&Sent>,
-) -> Option<WaypointData> {
-    if receiver.dimension != source.dimension {
-        return None;
-    }
-    let dx = receiver.pos[0] - source.pos[0];
-    let dy = receiver.pos[1] - source.pos[1];
-    let dz = receiver.pos[2] - source.pos[2];
+    point: &SourcePoint,
+    told: &mut Sent,
+    sources: &[Source],
+    encoder: Option<&FrameEncoder>,
+    packets: &mut Packets,
+) {
+    let frames = || {
+        sources[point.index as usize]
+            .frames
+            .as_deref()
+            .expect("every source is encoded before the pair loop")
+    };
+    let dx = receiver.pos[0] - point.pos[0];
+    let dy = receiver.pos[1] - point.pos[1];
+    let dz = receiver.pos[2] - point.pos[2];
     let dist_sq = dx * dx + dy * dy + dz * dz;
+    let range = if receiver.spectator {
+        f64::INFINITY
+    } else {
+        point.range.min(receiver.receive_range)
+    };
     // `doesSourceIgnoreReceiver`: ignored once the distance reaches the range.
-    if dist_sq >= range * range {
-        return None;
+    if receiver.dimension != point.dimension || dist_sq >= range * range {
+        if std::mem::take(told).tag != 0 {
+            packets.push(&frames().removal);
+        }
+        return;
     }
     if dist_sq > FAR * FAR {
-        if let Some(old) = old
-            && old.style == source.style
-            && old.color == source.color
-            && let WaypointData::Azimuth(old_angle) = old.data
-        {
-            // Skip `atan2` when the direction moved by clearly less than the azimuth step:
-            // a 2% margin covers the f32 rounding of the stored angle. `dot > 0` keeps the
-            // angle difference below a quarter turn, away from the `atan2` branch cut.
-            let [ox, oz] = old.az_dir;
-            let (ox, oz) = (f64::from(ox), f64::from(oz));
-            let dot = dx * ox + dz * oz;
-            let len_sq = dx * dx + dz * dz;
-            let old_sq = ox * ox + oz * oz;
-            let limit = 0.98 * AZIMUTH_STEP;
-            let cos = f64::from(limit).cos();
-            if dot > 0.0 && dot * dot >= len_sq * old_sq * cos * cos {
-                return Some(WaypointData::Azimuth(old_angle));
-            }
-        }
-        return Some(WaypointData::Azimuth(azimuth(receiver.pos, source.pos)));
+        sync_azimuth(receiver, point, told, [dx, dz], sources, encoder, packets);
+        return;
     }
-    let d_cx = (source.chunk[0] - receiver.home[0]).abs();
-    let d_cz = (source.chunk[1] - receiver.home[1]).abs();
-    if d_cx.max(d_cz) <= receiver.view {
-        Some(WaypointData::Position(source.block))
+    let apart = (point.chunk[0] - receiver.home[0])
+        .abs()
+        .max((point.chunk[1] - receiver.home[1]).abs());
+    let (kind, value) = if apart <= receiver.view {
+        (KIND_POSITION, point.block_rev)
     } else {
-        Some(WaypointData::Chunk(source.chunk))
+        (KIND_CHUNK, point.chunk_rev)
+    };
+    let tag = point.look | kind;
+    if told.tag == tag && told.value == value {
+        return;
     }
+    let placed = &frames().placed[kind as usize - 1];
+    match told.tag & KIND_MASK {
+        0 => packets.push(&placed[0]),
+        old if old == kind => packets.push(&placed[1]),
+        _ => {
+            packets.push(&frames().removal);
+            packets.push(&placed[0]);
+        }
+    }
+    *told = Sent {
+        tag,
+        value,
+        az_dir: [0; 2],
+    };
 }
 
-fn sync_shard(
-    shard: &mut FxMap<Uuid, Vec<Option<Sent>>>,
-    receivers: &[ReceiverInfo],
-    online: &HashMap<Uuid, OnlinePlayer>,
+/// The far case of [`sync_pair`]: beyond [`FAR`] blocks only the direction is sent.
+fn sync_azimuth(
+    receiver: &ReceiverInfo,
+    point: &SourcePoint,
+    told: &mut Sent,
+    [dx, dz]: [f64; 2],
     sources: &[Source],
-    dead: &[(usize, Arc<[u8]>)],
-    slot_count: usize,
-    out: &mut Vec<(Uuid, Arc<[u8]>)>,
+    encoder: Option<&FrameEncoder>,
+    packets: &mut Packets,
 ) {
-    // Drop offline receivers in O(receivers), not O(players^2). Always: a receiver that left
-    // and a new one that joined in the same shard leave the sizes equal, and a stale vector
-    // would be read against slots that now belong to other sources.
-    shard.retain(|rid, _| online.contains_key(rid));
-
-    for receiver in receivers {
-        let rid = receiver.uuid;
-        let rec_map = shard.entry(rid).or_default();
-        if rec_map.len() < slot_count {
-            rec_map.resize_with(slot_count, || None);
-        }
-
-        for (dead_slot, frame) in dead {
-            if rec_map[*dead_slot].take().is_some() {
-                out.push((rid, Arc::clone(frame)));
-            }
-        }
-
-        for source in sources {
-            if rid == source.uuid {
-                continue;
-            }
-            // Both ends, their ranges and the source style are unchanged since the previous
-            // sync: this pair's desired data and packet state are identical, so skip it
-            // without distance, angle or encoding work.
-            if receiver.unchanged && source.unchanged {
-                continue;
-            }
-            let cached = source.frames.as_deref();
-            let removal = || {
-                cached.map_or_else(
-                    || {
-                        frame_with(&TrackedWaypoint {
-                            operation: VarInt(1),
-                            uuid: source.uuid,
-                            style: DEFAULT_STYLE.to_owned(),
-                            color: None,
-                            data: WaypointData::Empty,
-                        })
-                    },
-                    |f| Arc::clone(&f.removal),
-                )
-            };
-            let range = if receiver.spectator {
-                f64::INFINITY
-            } else {
-                source
-                    .transmit
-                    .unwrap_or(f64::INFINITY)
-                    .min(receiver.receive_range)
-            };
-            let Some(data) = desired_info(receiver, source, range, rec_map[source.slot].as_ref())
-            else {
-                if rec_map[source.slot].take().is_some() {
-                    out.push((rid, removal()));
-                }
-                continue;
-            };
-
-            let op = match rec_map[source.slot].as_ref() {
-                None => 0,
-                Some(old)
-                    if old.data == data
-                        && old.style == source.style
-                        && old.color == source.color =>
-                {
-                    // Unchanged: zero memory writes to `Sent`, preserving L1 cache lines.
-                    continue;
-                }
-                Some(old) => match (&old.data, &data) {
-                    (WaypointData::Azimuth(a), WaypointData::Azimuth(b))
-                        if (a - b).abs() <= AZIMUTH_STEP
-                            && old.style == source.style
-                            && old.color == source.color =>
-                    {
-                        continue;
-                    }
-                    (a, b) if std::mem::discriminant(a) == std::mem::discriminant(b) => 2,
-                    _ => {
-                        out.push((rid, removal()));
-                        0
-                    }
-                },
-            };
-            let frame = cached.and_then(|f| f.frame(op, &data)).unwrap_or_else(|| {
-                let header = source_header(source.uuid, &source.style, source.color);
-                frame_tracked(op, &header, &data)
-            });
-            out.push((rid, frame));
-            let az_dir = match &data {
-                WaypointData::Azimuth(_) => [
-                    (receiver.pos[0] - source.pos[0]) as f32,
-                    (receiver.pos[2] - source.pos[2]) as f32,
-                ],
-                _ => [0.0, 0.0],
-            };
-            rec_map[source.slot] = Some(Sent {
-                data,
-                style: source.style.clone(),
-                color: source.color,
-                az_dir,
-            });
+    let tag = point.look | KIND_AZIMUTH;
+    let len_sq = dx * dx + dz * dz;
+    if told.tag == tag {
+        // Skip `atan2` when the direction moved by clearly less than the azimuth step: a 2%
+        // margin (1.7e-4 rad) covers the rounding of the stored direction (3e-5 rad) and angle.
+        // `dot > 0` keeps the angle difference below a quarter turn, away from the `atan2`
+        // branch cut.
+        let (ox, oz) = (f64::from(told.az_dir[0]), f64::from(told.az_dir[1]));
+        let dot = dx * ox + dz * oz;
+        if dot > 0.0 && dot * dot >= len_sq * (ox * ox + oz * oz) * AZIMUTH_KEEP_COS_SQ {
+            return;
         }
     }
+    let angle = azimuth(receiver.pos, point.pos);
+    if told.tag == tag && (f32::from_bits(told.value) - angle).abs() <= AZIMUTH_STEP {
+        return;
+    }
+    let source = &sources[point.index as usize];
+    let operation = match told.tag & KIND_MASK {
+        0 => 0,
+        KIND_AZIMUTH => 2,
+        _ => {
+            if let Some(frames) = &source.frames {
+                packets.push(&frames.removal);
+            }
+            0
+        }
+    };
+    let header = source_header(source.uuid, &source.style, source.color);
+    let data = WaypointData::Azimuth(angle);
+    packets.push(&finish(encoder, frame_tracked(operation, &header, &data)));
+    let scale = f64::from(i16::MAX) / len_sq.sqrt().max(f64::MIN_POSITIVE);
+    *told = Sent {
+        tag,
+        value: angle.to_bits(),
+        az_dir: [(dx * scale).round() as i16, (dz * scale).round() as i16],
+    };
 }
 #[cfg(test)]
 mod tests {
@@ -1189,22 +1278,170 @@ mod tests {
         );
     }
 
+    /// With a shared encoder the client gets the same packets, as one run of wire frames.
     #[test]
-    fn interleaved_packets_are_grouped_per_receiver() {
-        let a = Uuid::from_u128(1);
-        let b = Uuid::from_u128(2);
-        let packet = |byte: u8| Arc::<[u8]>::from([byte]);
-        let batches = group_by_receiver(vec![
-            (a, packet(1)),
-            (b, packet(2)),
-            (a, packet(3)),
-            (b, packet(4)),
-            (a, packet(5)),
-        ]);
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[&a].len(), 3);
-        assert_eq!(batches[&b].len(), 2);
-        assert_eq!(&*batches[&a][2], &[5]);
+    fn framed_sync_carries_the_same_packets() {
+        let encoder = FrameEncoder::new_compressed(Some(256), 6, true);
+        let mut online = HashMap::new();
+        for i in 0..40_u128 {
+            let pos = [i as f64 * 25.0, 64.0, (i % 7) as f64];
+            online.insert(Uuid::from_u128(i + 1), player(pos, Dimension::Overworld));
+        }
+        let (mut plain, mut framed) = (Locator::default(), Locator::default());
+        let (styles, none) = (BTreeMap::new(), Default::default());
+        for step in 0..30 {
+            for (i, player) in online.values_mut().enumerate() {
+                player.pos[0] += f64::from(step % 5) * 0.4 + i as f64 * 0.01;
+                player.pos[2] -= 0.3;
+            }
+            let mut expected: FxMap<Uuid, Vec<u8>> = FxMap::default();
+            for (receiver, body) in plain.sync(&online, &styles, &none, &[]) {
+                encoder.encode(&body, expected.entry(receiver).or_default());
+            }
+            let mut got: FxMap<Uuid, Vec<u8>> = FxMap::default();
+            framed.sync_with(
+                &online,
+                &styles,
+                &none,
+                &[],
+                Some(&encoder),
+                &mut |to, m| {
+                    let Outbound::SharedFramedBytes(bytes) = m else {
+                        panic!("expected frames");
+                    };
+                    assert!(got.insert(to, bytes.to_vec()).is_none(), "one message each");
+                },
+            );
+            // Both walk the same map, so the order of the sources is the same too.
+            assert_eq!(got, expected, "step {step}");
+        }
+    }
+
+    /// Replays the packets as a client and compares with what vanilla's rules ask for, while
+    /// players wander across every distance band, change dimension, look and visibility.
+    #[test]
+    fn a_client_replaying_the_packets_ends_with_the_right_waypoints() {
+        let mut state = 7_u64;
+        let mut next = move |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        let id = |i: u64| Uuid::from_u128(u128::from(i) + 1);
+        let mut online = HashMap::new();
+        for i in 0..30 {
+            let pos = [next(900) as f64, 64.0, next(900) as f64];
+            online.insert(id(i), player(pos, Dimension::Overworld));
+        }
+        let mut locator = Locator::default();
+        let mut styles = BTreeMap::new();
+        let mut spectators = std::collections::BTreeSet::new();
+        type Seen = (WaypointData, String, Option<u32>);
+        let mut clients: HashMap<Uuid, HashMap<Uuid, Seen>> = HashMap::new();
+        for _ in 0..400 {
+            for player in online.values_mut() {
+                if next(3) > 0 {
+                    player.pos[0] += next(9) as f64 - 4.0;
+                    player.pos[2] += next(100) as f64 / 25.0 - 2.0;
+                }
+            }
+            let who = id(next(30));
+            match next(12) {
+                0 if online.remove(&who).is_some() => {
+                    clients.remove(&who);
+                }
+                0 | 1 => {
+                    let pos = [next(900) as f64, 64.0, next(900) as f64];
+                    // A replaced connection starts with an empty bar on both sides.
+                    if let std::collections::hash_map::Entry::Vacant(slot) = online.entry(who) {
+                        slot.insert(player(pos, Dimension::Overworld));
+                    }
+                }
+                2 => {
+                    if let Some(p) = online.get_mut(&who) {
+                        p.dimension = [Dimension::Overworld, Dimension::Nether][next(2) as usize];
+                    }
+                }
+                3 => {
+                    if !spectators.remove(&who) {
+                        spectators.insert(who);
+                    }
+                }
+                4 => {
+                    let color = Some(format!("{:06x}", next(0xFF_FFFF)));
+                    styles.insert(who, WaypointStyle { color, style: None });
+                }
+                5 => {
+                    let range = [50.0, 6e7][next(2) as usize];
+                    locator.ranges.insert(who, (range, 6e7));
+                }
+                _ => {}
+            }
+            for (receiver, body) in locator.sync(&online, &styles, &spectators, &[]) {
+                let packet = decode(&body);
+                let client = clients.entry(receiver).or_default();
+                let seen = (packet.data, packet.style, packet.color);
+                match packet.operation.0 {
+                    0 => assert!(client.insert(packet.uuid, seen).is_none(), "tracked twice"),
+                    1 => assert!(client.remove(&packet.uuid).is_some(), "unknown removed"),
+                    _ => {
+                        let old = client.insert(packet.uuid, seen.clone()).expect("tracked");
+                        assert_eq!(
+                            std::mem::discriminant(&old.0),
+                            std::mem::discriminant(&seen.0)
+                        );
+                    }
+                }
+            }
+            for (rid, receiver) in &online {
+                let empty = HashMap::new();
+                let client = clients.get(rid).unwrap_or(&empty);
+                let mut expected = 0;
+                for (sid, source) in &online {
+                    let delta: Vec<f64> = (0..3).map(|a| receiver.pos[a] - source.pos[a]).collect();
+                    let distance = delta.iter().map(|d| d * d).sum::<f64>().sqrt();
+                    let limit = locator.ranges.get(sid).map_or(f64::INFINITY, |r| r.0);
+                    let limit = if spectators.contains(rid) {
+                        f64::INFINITY
+                    } else {
+                        limit
+                    };
+                    if rid == sid
+                        || spectators.contains(sid)
+                        || receiver.dimension != source.dimension
+                        || distance >= limit
+                    {
+                        assert!(!client.contains_key(sid));
+                        continue;
+                    }
+                    expected += 1;
+                    let (data, _, color) = &client[sid];
+                    let wanted = styles.get(sid).and_then(|s| color_of(s.color.as_deref()?));
+                    assert_eq!(*color, wanted);
+                    let block = source.pos.map(|v| v.floor() as i32);
+                    let chunk = [block[0] >> 4, block[2] >> 4];
+                    let home = [0, 2].map(|a| (receiver.pos[a].floor() as i32) >> 4);
+                    let near = (0..2).all(|a| (chunk[a] - home[a]).abs() <= receiver.view);
+                    match data {
+                        WaypointData::Azimuth(angle) => {
+                            assert!(distance > FAR);
+                            let off = (angle - azimuth(receiver.pos, source.pos)).abs();
+                            let off = off.min((off - std::f32::consts::TAU).abs());
+                            assert!(off <= AZIMUTH_STEP * 1.001, "{off}");
+                        }
+                        WaypointData::Position(at) => {
+                            assert!(distance <= FAR && near && *at == block);
+                        }
+                        WaypointData::Chunk(at) => {
+                            assert!(distance <= FAR && !near && *at == chunk);
+                        }
+                        WaypointData::Empty => panic!("empty waypoint"),
+                    }
+                }
+                assert_eq!(client.len(), expected);
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,302 @@
+combat 100 baseline global avg_10s_ms: n=5 median=0.03 range=0.02..0.04
+combat 100 baseline global max p99_10s_ms: n=5 median=0.34 range=0.15..0.55
+combat 100 baseline peak KiB: n=5 median=932852.00 range=871372.00..1056272.00
+combat 100 baseline server cpu cores: n=5 median=0.35 range=0.29..0.37
+combat 100 baseline region avg_10s_ms: n=5 median=8.27 range=7.13..8.59
+combat 100 baseline region max p99_10s_ms: n=5 median=22.95 range=19.81..25.87
+combat 100 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+combat 100 candidate global avg_10s_ms: n=5 median=0.02 range=0.02..0.03
+combat 100 candidate global max p99_10s_ms: n=5 median=0.21 range=0.08..0.33
+combat 100 candidate peak KiB: n=5 median=904288.00 range=815596.00..1019072.00
+combat 100 candidate server cpu cores: n=5 median=0.33 range=0.28..0.34
+combat 100 candidate region avg_10s_ms: n=5 median=7.37 range=6.91..7.62
+combat 100 candidate region max p99_10s_ms: n=5 median=22.01 range=15.01..27.27
+combat 100 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+combat 2000 baseline global avg_10s_ms: n=5 median=0.20 range=0.16..0.21
+combat 2000 baseline global max p99_10s_ms: n=5 median=70.85 range=28.96..84.54
+combat 2000 baseline peak KiB: n=5 median=3313324.00 range=2970588.00..3492088.00
+combat 2000 baseline server cpu cores: n=5 median=2.50 range=2.45..2.54
+combat 2000 candidate global avg_10s_ms: n=5 median=0.15 range=0.14..0.22
+combat 2000 candidate global max p99_10s_ms: n=5 median=85.46 range=55.67..120.07
+combat 2000 candidate peak KiB: n=5 median=2722556.00 range=2607136.00..2873932.00
+combat 2000 candidate server cpu cores: n=5 median=1.80 range=1.77..1.81
+combat 2000 candidate region avg_10s_ms: n=5 median=58.22 range=53.74..61.62
+combat 2000 candidate region max p99_10s_ms: n=5 median=136.76 range=109.94..139.69
+combat 2000 candidate region tps_5s: n=5 median=18.27 range=16.47..19.43
+combat 400 baseline global avg_10s_ms: n=5 median=0.13 range=0.03..0.18
+combat 400 baseline global max p99_10s_ms: n=5 median=2.60 range=0.10..3.81
+combat 400 baseline peak KiB: n=5 median=1338856.00 range=1173164.00..1653420.00
+combat 400 baseline server cpu cores: n=5 median=0.98 range=0.87..1.05
+combat 400 baseline region avg_10s_ms: n=5 median=24.37 range=21.84..26.33
+combat 400 baseline region max p99_10s_ms: n=5 median=107.89 range=88.97..171.82
+combat 400 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+combat 400 candidate global avg_10s_ms: n=5 median=0.20 range=0.10..0.22
+combat 400 candidate global max p99_10s_ms: n=5 median=3.59 range=1.39..4.67
+combat 400 candidate peak KiB: n=5 median=1329436.00 range=1261192.00..1412952.00
+combat 400 candidate server cpu cores: n=5 median=0.66 range=0.63..0.75
+combat 400 candidate region avg_10s_ms: n=5 median=12.87 range=12.33..14.61
+combat 400 candidate region max p99_10s_ms: n=5 median=52.50 range=47.09..63.08
+combat 400 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+combat 800 baseline global avg_10s_ms: n=5 median=0.06 range=0.06..0.08
+combat 800 baseline global max p99_10s_ms: n=5 median=21.56 range=2.12..35.72
+combat 800 baseline peak KiB: n=5 median=1826620.00 range=1495012.00..1883892.00
+combat 800 baseline server cpu cores: n=5 median=2.52 range=2.51..2.64
+combat 800 baseline region avg_10s_ms: n=5 median=94.38 range=92.41..96.92
+combat 800 baseline region max p99_10s_ms: n=5 median=976.57 range=736.77..1014.65
+combat 800 baseline region tps_5s: n=5 median=6.24 range=6.01..6.36
+combat 800 candidate global avg_10s_ms: n=5 median=0.88 range=0.62..1.03
+combat 800 candidate global max p99_10s_ms: n=5 median=12.80 range=6.81..27.32
+combat 800 candidate peak KiB: n=5 median=1711136.00 range=1470772.00..1867836.00
+combat 800 candidate server cpu cores: n=5 median=1.22 range=1.10..1.37
+combat 800 candidate region avg_10s_ms: n=5 median=25.53 range=23.70..29.55
+combat 800 candidate region max p99_10s_ms: n=5 median=164.39 range=152.81..177.03
+combat 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+explore 2000 baseline global avg_10s_ms: n=5 median=15.86 range=13.25..18.26
+explore 2000 baseline global max p99_10s_ms: n=5 median=69.53 range=49.98..81.97
+explore 2000 baseline peak KiB: n=5 median=3543888.00 range=3268280.00..3645060.00
+explore 2000 baseline server cpu cores: n=5 median=2.86 range=2.82..2.92
+explore 2000 baseline region avg_10s_ms: n=5 median=51.32 range=48.28..60.36
+explore 2000 baseline region max p99_10s_ms: n=5 median=172.76 range=142.25..237.00
+explore 2000 baseline region tps_5s: n=5 median=20.00 range=18.61..20.00
+explore 2000 candidate global avg_10s_ms: n=5 median=16.98 range=14.13..19.44
+explore 2000 candidate global max p99_10s_ms: n=5 median=57.42 range=43.85..64.73
+explore 2000 candidate peak KiB: n=5 median=2791260.00 range=2448640.00..3124208.00
+explore 2000 candidate server cpu cores: n=5 median=2.63 range=2.57..2.72
+explore 2000 candidate region avg_10s_ms: n=5 median=52.23 range=44.66..54.09
+explore 2000 candidate region max p99_10s_ms: n=5 median=137.58 range=108.75..162.21
+explore 2000 candidate region tps_5s: n=5 median=20.00 range=19.30..20.00
+explore 800 baseline global avg_10s_ms: n=5 median=9.27 range=7.43..11.25
+explore 800 baseline global max p99_10s_ms: n=5 median=37.25 range=26.33..46.62
+explore 800 baseline peak KiB: n=5 median=1737512.00 range=1511656.00..1874224.00
+explore 800 baseline server cpu cores: n=5 median=2.60 range=2.60..2.74
+explore 800 baseline region avg_10s_ms: n=5 median=30.43 range=26.20..32.76
+explore 800 baseline region max p99_10s_ms: n=5 median=82.52 range=57.61..104.56
+explore 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+explore 800 candidate global avg_10s_ms: n=5 median=7.73 range=6.51..10.30
+explore 800 candidate global max p99_10s_ms: n=5 median=32.01 range=26.75..42.98
+explore 800 candidate peak KiB: n=5 median=1616484.00 range=1466288.00..1731420.00
+explore 800 candidate server cpu cores: n=5 median=2.10 range=2.07..2.28
+explore 800 candidate region avg_10s_ms: n=5 median=28.89 range=25.37..33.69
+explore 800 candidate region max p99_10s_ms: n=5 median=80.62 range=63.81..85.99
+explore 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 100 baseline global avg_10s_ms: n=5 median=0.02 range=0.02..0.03
+group 100 baseline global max p99_10s_ms: n=5 median=0.19 range=0.15..0.20
+group 100 baseline peak KiB: n=5 median=726020.00 range=717676.00..784592.00
+group 100 baseline server cpu cores: n=5 median=0.22 range=0.22..0.22
+group 100 baseline region avg_10s_ms: n=5 median=5.93 range=5.63..6.07
+group 100 baseline region max p99_10s_ms: n=5 median=9.96 range=8.87..11.00
+group 100 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 100 candidate global avg_10s_ms: n=5 median=0.02 range=0.02..0.02
+group 100 candidate global max p99_10s_ms: n=5 median=0.14 range=0.11..0.18
+group 100 candidate peak KiB: n=5 median=704536.00 range=697668.00..738256.00
+group 100 candidate server cpu cores: n=5 median=0.23 range=0.21..0.24
+group 100 candidate region avg_10s_ms: n=5 median=6.02 range=5.76..6.29
+group 100 candidate region max p99_10s_ms: n=5 median=10.29 range=9.80..13.77
+group 100 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 2000 baseline global avg_10s_ms: n=5 median=3.24 range=2.35..4.86
+group 2000 baseline global max p99_10s_ms: n=5 median=29.43 range=20.86..39.91
+group 2000 baseline peak KiB: n=5 median=3254248.00 range=3178968.00..3427268.00
+group 2000 baseline server cpu cores: n=5 median=2.05 range=1.80..2.37
+group 2000 baseline region avg_10s_ms: n=5 median=40.16 range=36.95..51.33
+group 2000 baseline region max p99_10s_ms: n=5 median=124.19 range=92.95..130.71
+group 2000 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 2000 candidate global avg_10s_ms: n=5 median=2.35 range=1.97..4.02
+group 2000 candidate global max p99_10s_ms: n=5 median=18.61 range=17.84..49.12
+group 2000 candidate peak KiB: n=5 median=2734564.00 range=2379752.00..3033548.00
+group 2000 candidate server cpu cores: n=5 median=1.72 range=1.52..1.83
+group 2000 candidate region avg_10s_ms: n=5 median=35.67 range=32.58..39.69
+group 2000 candidate region max p99_10s_ms: n=5 median=104.97 range=81.81..145.50
+group 2000 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 400 baseline global avg_10s_ms: n=5 median=0.06 range=0.06..0.07
+group 400 baseline global max p99_10s_ms: n=5 median=0.75 range=0.54..1.19
+group 400 baseline peak KiB: n=5 median=1199680.00 range=1118736.00..1272860.00
+group 400 baseline server cpu cores: n=5 median=0.43 range=0.42..0.46
+group 400 baseline region avg_10s_ms: n=5 median=10.01 range=9.87..10.48
+group 400 baseline region max p99_10s_ms: n=5 median=16.25 range=14.68..32.59
+group 400 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 400 candidate global avg_10s_ms: n=5 median=0.06 range=0.05..0.08
+group 400 candidate global max p99_10s_ms: n=5 median=1.00 range=0.68..1.44
+group 400 candidate peak KiB: n=5 median=1218872.00 range=1052264.00..1312100.00
+group 400 candidate server cpu cores: n=5 median=0.43 range=0.41..0.47
+group 400 candidate region avg_10s_ms: n=5 median=10.43 range=9.63..10.54
+group 400 candidate region max p99_10s_ms: n=5 median=18.68 range=14.68..25.00
+group 400 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 800 baseline global avg_10s_ms: n=5 median=0.24 range=0.21..0.26
+group 800 baseline global max p99_10s_ms: n=5 median=5.78 range=3.98..6.08
+group 800 baseline peak KiB: n=5 median=1701212.00 range=1640804.00..1771876.00
+group 800 baseline server cpu cores: n=5 median=0.81 range=0.75..0.85
+group 800 baseline region avg_10s_ms: n=5 median=18.21 range=17.04..19.79
+group 800 baseline region max p99_10s_ms: n=5 median=48.10 range=37.34..50.40
+group 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+group 800 candidate global avg_10s_ms: n=5 median=0.22 range=0.13..0.28
+group 800 candidate global max p99_10s_ms: n=5 median=4.59 range=3.13..6.45
+group 800 candidate peak KiB: n=5 median=1605964.00 range=1528152.00..1710984.00
+group 800 candidate server cpu cores: n=5 median=0.79 range=0.74..0.80
+group 800 candidate region avg_10s_ms: n=5 median=17.93 range=15.82..19.52
+group 800 candidate region max p99_10s_ms: n=5 median=43.21 range=34.76..48.28
+group 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+redstone 2000 baseline global avg_10s_ms: n=5 median=3.93 range=3.09..6.65
+redstone 2000 baseline global max p99_10s_ms: n=5 median=31.82 range=28.29..46.34
+redstone 2000 baseline peak KiB: n=5 median=2921096.00 range=2816232.00..3055576.00
+redstone 2000 baseline server cpu cores: n=5 median=2.24 range=2.14..2.51
+redstone 2000 baseline region avg_10s_ms: n=5 median=44.67 range=42.13..52.48
+redstone 2000 baseline region max p99_10s_ms: n=5 median=138.76 range=126.40..152.58
+redstone 2000 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+redstone 2000 candidate global avg_10s_ms: n=5 median=2.77 range=1.94..3.15
+redstone 2000 candidate global max p99_10s_ms: n=5 median=21.45 range=14.98..27.49
+redstone 2000 candidate peak KiB: n=5 median=2384532.00 range=2353048.00..2816516.00
+redstone 2000 candidate server cpu cores: n=5 median=1.92 range=1.65..1.97
+redstone 2000 candidate region avg_10s_ms: n=5 median=38.59 range=32.93..41.55
+redstone 2000 candidate region max p99_10s_ms: n=5 median=108.14 range=100.15..129.63
+redstone 2000 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+redstone 800 baseline global avg_10s_ms: n=5 median=0.21 range=0.14..0.33
+redstone 800 baseline global max p99_10s_ms: n=5 median=4.18 range=2.25..6.02
+redstone 800 baseline peak KiB: n=5 median=1404224.00 range=1381800.00..1626500.00
+redstone 800 baseline server cpu cores: n=5 median=0.85 range=0.76..0.88
+redstone 800 baseline region avg_10s_ms: n=5 median=17.99 range=16.63..18.81
+redstone 800 baseline region max p99_10s_ms: n=5 median=44.17 range=30.51..53.34
+redstone 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+redstone 800 candidate global avg_10s_ms: n=5 median=0.18 range=0.15..0.23
+redstone 800 candidate global max p99_10s_ms: n=5 median=3.72 range=2.31..5.27
+redstone 800 candidate peak KiB: n=5 median=1434032.00 range=1333344.00..1480376.00
+redstone 800 candidate server cpu cores: n=5 median=0.81 range=0.78..0.85
+redstone 800 candidate region avg_10s_ms: n=5 median=17.49 range=16.43..19.33
+redstone 800 candidate region max p99_10s_ms: n=5 median=39.36 range=30.29..44.28
+redstone 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+spread 2000 baseline global avg_10s_ms: n=5 median=14.18 range=13.14..16.64
+spread 2000 baseline global max p99_10s_ms: n=5 median=65.03 range=55.39..71.84
+spread 2000 baseline peak KiB: n=5 median=3551528.00 range=3380480.00..3606892.00
+spread 2000 baseline server cpu cores: n=5 median=2.86 range=2.82..2.89
+spread 2000 baseline region avg_10s_ms: n=5 median=52.82 range=49.66..54.94
+spread 2000 baseline region max p99_10s_ms: n=5 median=160.02 range=145.62..176.93
+spread 2000 baseline region tps_5s: n=5 median=19.82 range=19.23..20.00
+spread 2000 candidate global avg_10s_ms: n=5 median=19.86 range=15.98..21.94
+spread 2000 candidate global max p99_10s_ms: n=5 median=59.19 range=51.90..65.01
+spread 2000 candidate peak KiB: n=5 median=2777832.00 range=2698324.00..3031420.00
+spread 2000 candidate server cpu cores: n=5 median=2.60 range=2.53..2.64
+spread 2000 candidate region avg_10s_ms: n=5 median=46.96 range=43.51..49.01
+spread 2000 candidate region max p99_10s_ms: n=5 median=127.58 range=109.93..142.04
+spread 2000 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+spread 800 baseline global avg_10s_ms: n=5 median=6.28 range=5.69..7.55
+spread 800 baseline global max p99_10s_ms: n=5 median=32.33 range=26.63..36.83
+spread 800 baseline peak KiB: n=5 median=1842100.00 range=1747100.00..1922672.00
+spread 800 baseline server cpu cores: n=5 median=1.74 range=1.59..1.98
+spread 800 baseline region avg_10s_ms: n=5 median=31.93 range=29.18..33.42
+spread 800 baseline region max p99_10s_ms: n=5 median=90.41 range=81.68..97.05
+spread 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+spread 800 candidate global avg_10s_ms: n=5 median=4.67 range=4.37..6.84
+spread 800 candidate global max p99_10s_ms: n=5 median=31.71 range=27.52..35.23
+spread 800 candidate peak KiB: n=5 median=1613980.00 range=1545800.00..1882128.00
+spread 800 candidate server cpu cores: n=5 median=1.18 range=1.09..1.36
+spread 800 candidate region avg_10s_ms: n=5 median=29.52 range=27.87..30.11
+spread 800 candidate region max p99_10s_ms: n=5 median=93.61 range=83.73..110.97
+spread 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: combat 2000 baseline global avg_10s_ms: n=5 median=0.17 range=0.15..0.18
+final build: combat 2000 baseline global max p99_10s_ms: n=5 median=92.24 range=67.62..119.50
+final build: combat 2000 baseline peak KiB: n=5 median=3040056.00 range=3035100.00..3212232.00
+final build: combat 2000 baseline server cpu cores: n=5 median=2.58 range=2.54..2.67
+final build: combat 2000 candidate global avg_10s_ms: n=5 median=0.16 range=0.14..0.18
+final build: combat 2000 candidate global max p99_10s_ms: n=5 median=82.09 range=76.78..120.19
+final build: combat 2000 candidate peak KiB: n=5 median=1818348.00 range=1757376.00..1836684.00
+final build: combat 2000 candidate server cpu cores: n=5 median=1.82 range=1.79..1.87
+final build: combat 2000 candidate region avg_10s_ms: n=5 median=57.21 range=52.96..63.13
+final build: combat 2000 candidate region max p99_10s_ms: n=5 median=124.45 range=108.58..150.68
+final build: combat 2000 candidate region tps_5s: n=5 median=18.43 range=16.46..18.90
+final build: combat 800 baseline global avg_10s_ms: n=5 median=0.07 range=0.06..0.08
+final build: combat 800 baseline global max p99_10s_ms: n=5 median=2.37 range=0.38..22.29
+final build: combat 800 baseline peak KiB: n=5 median=1746288.00 range=1574472.00..2075644.00
+final build: combat 800 baseline server cpu cores: n=5 median=2.61 range=2.45..2.67
+final build: combat 800 baseline region avg_10s_ms: n=5 median=94.78 range=92.57..97.37
+final build: combat 800 baseline region max p99_10s_ms: n=5 median=872.06 range=567.87..1031.84
+final build: combat 800 baseline region tps_5s: n=5 median=6.14 range=6.05..6.26
+final build: combat 800 candidate global avg_10s_ms: n=5 median=0.73 range=0.62..0.80
+final build: combat 800 candidate global max p99_10s_ms: n=5 median=15.63 range=7.09..24.01
+final build: combat 800 candidate peak KiB: n=5 median=995996.00 range=989596.00..1028384.00
+final build: combat 800 candidate server cpu cores: n=5 median=1.22 range=1.15..1.28
+final build: combat 800 candidate region avg_10s_ms: n=5 median=26.27 range=25.48..27.51
+final build: combat 800 candidate region max p99_10s_ms: n=5 median=162.12 range=145.04..187.96
+final build: combat 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: explore 800 baseline global avg_10s_ms: n=5 median=7.57 range=7.01..8.51
+final build: explore 800 baseline global max p99_10s_ms: n=5 median=27.92 range=22.44..36.43
+final build: explore 800 baseline peak KiB: n=5 median=1749980.00 range=1514368.00..2048424.00
+final build: explore 800 baseline server cpu cores: n=5 median=2.71 range=2.53..2.74
+final build: explore 800 baseline region avg_10s_ms: n=5 median=28.96 range=25.83..33.15
+final build: explore 800 baseline region max p99_10s_ms: n=5 median=76.93 range=63.53..103.34
+final build: explore 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: explore 800 candidate global avg_10s_ms: n=5 median=7.77 range=6.89..9.26
+final build: explore 800 candidate global max p99_10s_ms: n=5 median=29.21 range=26.87..31.04
+final build: explore 800 candidate peak KiB: n=5 median=1020224.00 range=1009860.00..1022752.00
+final build: explore 800 candidate server cpu cores: n=5 median=2.11 range=2.06..2.19
+final build: explore 800 candidate region avg_10s_ms: n=5 median=28.95 range=27.67..29.68
+final build: explore 800 candidate region max p99_10s_ms: n=5 median=78.29 range=66.05..87.00
+final build: explore 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: group 100 baseline global avg_10s_ms: n=5 median=0.02 range=0.02..0.03
+final build: group 100 baseline global max p99_10s_ms: n=5 median=0.21 range=0.13..0.23
+final build: group 100 baseline peak KiB: n=5 median=730444.00 range=704052.00..744744.00
+final build: group 100 baseline server cpu cores: n=5 median=0.28 range=0.24..0.30
+final build: group 100 baseline region avg_10s_ms: n=5 median=7.31 range=6.65..8.07
+final build: group 100 baseline region max p99_10s_ms: n=5 median=11.81 range=10.76..23.27
+final build: group 100 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: group 100 candidate global avg_10s_ms: n=5 median=0.03 range=0.02..0.03
+final build: group 100 candidate global max p99_10s_ms: n=5 median=0.24 range=0.14..0.27
+final build: group 100 candidate peak KiB: n=5 median=471396.00 range=466508.00..484752.00
+final build: group 100 candidate server cpu cores: n=5 median=0.30 range=0.27..0.30
+final build: group 100 candidate region avg_10s_ms: n=5 median=8.14 range=7.35..8.72
+final build: group 100 candidate region max p99_10s_ms: n=5 median=11.56 range=10.77..14.45
+final build: group 100 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: group 800 baseline global avg_10s_ms: n=5 median=0.25 range=0.20..0.34
+final build: group 800 baseline global max p99_10s_ms: n=5 median=5.76 range=4.50..8.31
+final build: group 800 baseline peak KiB: n=5 median=1582868.00 range=1485072.00..1892544.00
+final build: group 800 baseline server cpu cores: n=5 median=0.80 range=0.75..0.89
+final build: group 800 baseline region avg_10s_ms: n=5 median=18.40 range=17.20..19.39
+final build: group 800 baseline region max p99_10s_ms: n=5 median=30.30 range=28.29..36.80
+final build: group 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: group 800 candidate global avg_10s_ms: n=5 median=0.16 range=0.12..0.24
+final build: group 800 candidate global max p99_10s_ms: n=5 median=3.06 range=1.31..4.09
+final build: group 800 candidate peak KiB: n=5 median=957468.00 range=947816.00..971668.00
+final build: group 800 candidate server cpu cores: n=5 median=0.85 range=0.77..0.89
+final build: group 800 candidate region avg_10s_ms: n=5 median=19.67 range=17.37..20.53
+final build: group 800 candidate region max p99_10s_ms: n=5 median=29.41 range=28.35..31.22
+final build: group 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: redstone 800 baseline global avg_10s_ms: n=5 median=0.18 range=0.11..0.34
+final build: redstone 800 baseline global max p99_10s_ms: n=5 median=2.83 range=1.35..7.18
+final build: redstone 800 baseline peak KiB: n=5 median=1434032.00 range=1411160.00..1732444.00
+final build: redstone 800 baseline server cpu cores: n=5 median=0.83 range=0.76..0.91
+final build: redstone 800 baseline region avg_10s_ms: n=5 median=17.23 range=16.06..18.98
+final build: redstone 800 baseline region max p99_10s_ms: n=5 median=35.03 range=31.77..47.78
+final build: redstone 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: redstone 800 candidate global avg_10s_ms: n=5 median=0.17 range=0.11..0.21
+final build: redstone 800 candidate global max p99_10s_ms: n=5 median=2.85 range=1.53..5.68
+final build: redstone 800 candidate peak KiB: n=5 median=906400.00 range=887204.00..941764.00
+final build: redstone 800 candidate server cpu cores: n=5 median=0.84 range=0.79..0.88
+final build: redstone 800 candidate region avg_10s_ms: n=5 median=19.10 range=17.28..19.38
+final build: redstone 800 candidate region max p99_10s_ms: n=5 median=38.18 range=32.47..38.35
+final build: redstone 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: spread 2000 baseline global avg_10s_ms: n=5 median=16.11 range=14.73..16.64
+final build: spread 2000 baseline global max p99_10s_ms: n=5 median=75.94 range=54.70..79.26
+final build: spread 2000 baseline peak KiB: n=5 median=3462632.00 range=3166604.00..3724580.00
+final build: spread 2000 baseline server cpu cores: n=5 median=2.87 range=2.85..2.94
+final build: spread 2000 baseline region avg_10s_ms: n=5 median=48.88 range=46.45..55.66
+final build: spread 2000 baseline region max p99_10s_ms: n=5 median=174.28 range=148.87..189.35
+final build: spread 2000 baseline region tps_5s: n=5 median=20.00 range=19.91..20.00
+final build: spread 2000 candidate global avg_10s_ms: n=5 median=16.39 range=15.38..17.34
+final build: spread 2000 candidate global max p99_10s_ms: n=5 median=52.37 range=44.27..54.39
+final build: spread 2000 candidate peak KiB: n=5 median=1751352.00 range=1700964.00..1776324.00
+final build: spread 2000 candidate server cpu cores: n=5 median=2.61 range=2.58..2.72
+final build: spread 2000 candidate region avg_10s_ms: n=5 median=49.94 range=48.81..54.03
+final build: spread 2000 candidate region max p99_10s_ms: n=5 median=120.72 range=112.55..129.56
+final build: spread 2000 candidate region tps_5s: n=5 median=20.00 range=18.56..20.00
+final build: spread 800 baseline global avg_10s_ms: n=5 median=6.95 range=5.75..8.63
+final build: spread 800 baseline global max p99_10s_ms: n=5 median=32.59 range=29.57..41.28
+final build: spread 800 baseline peak KiB: n=5 median=1708780.00 range=1618008.00..1732956.00
+final build: spread 800 baseline server cpu cores: n=5 median=1.93 range=1.60..2.07
+final build: spread 800 baseline region avg_10s_ms: n=5 median=32.06 range=29.09..35.10
+final build: spread 800 baseline region max p99_10s_ms: n=5 median=96.55 range=81.51..106.70
+final build: spread 800 baseline region tps_5s: n=5 median=20.00 range=20.00..20.00
+final build: spread 800 candidate global avg_10s_ms: n=5 median=4.14 range=3.00..4.67
+final build: spread 800 candidate global max p99_10s_ms: n=5 median=25.96 range=24.91..37.33
+final build: spread 800 candidate peak KiB: n=5 median=1013000.00 range=1011016.00..1025320.00
+final build: spread 800 candidate server cpu cores: n=5 median=1.18 range=0.94..1.40
+final build: spread 800 candidate region avg_10s_ms: n=5 median=28.38 range=25.44..32.76
+final build: spread 800 candidate region max p99_10s_ms: n=5 median=78.92 range=68.25..97.84
+final build: spread 800 candidate region tps_5s: n=5 median=20.00 range=20.00..20.00

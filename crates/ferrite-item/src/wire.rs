@@ -242,7 +242,6 @@ impl ItemStack {
     }
 
     /// The stack as a client can see it: without the components that have no network form.
-    #[cfg(feature = "protocol")]
     fn without_unsendable(&self) -> Self {
         let mut known = self.clone();
         for (id, component) in self.components.added() {
@@ -2437,6 +2436,10 @@ impl<'a> Reader<'a> {
                 let element = self.u8()?;
                 let count = self.i32()?;
                 let count = self.array_len(count)?;
+                // Vanilla's "Missing type on ListTag"; such elements would take no bytes.
+                if element == 0 && count > 0 {
+                    return Err(WireError::NbtTag(0));
+                }
                 for _ in 0..count {
                     self.skip_nbt_payload(element, depth + 1)?;
                 }

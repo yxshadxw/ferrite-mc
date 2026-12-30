@@ -308,7 +308,9 @@ impl<'a> Reader<'a> {
         }
         macro_rules! collect {
             ($tag:ident, $list:ident) => {{
-                let mut v = Vec::with_capacity(n);
+                // `n` is what the input claims, and lists nest: room for more than the first few
+                // KiB is only made as the elements arrive.
+                let mut v = Vec::with_capacity(n.min(64));
                 for _ in 0..n {
                     if let Tag::$tag(x) = self.tag(id, depth)? {
                         v.push(x);

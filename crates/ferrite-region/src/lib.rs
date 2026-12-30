@@ -30,12 +30,21 @@
 //! TPS jitter (by about ±50% at 1 thread in `examples/throughput.rs`) even
 //! though the long-run share is even. Sharing CPU in proportion to section
 //! count would need cost-aware (weighted fair) scheduling, which is not done.
+//!
+//! # Panics
+//!
+//! A region whose tick or task panics is *lost*: its data may be half changed, so it never runs
+//! again and nothing merges with it, and [`Shutdown::lost`] hands it back apart from the sound
+//! regions. The others keep ticking until the owner of the scheduler, told through
+//! [`Scheduler::on_panic`], shuts down. Tasks for a lost region are dropped, which wakes whoever
+//! waits for their answer. The global region is treated the same way.
 
 use ferrite_math::fx::{FxMap as FastMap, FxSet as FastSet};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -635,6 +644,11 @@ struct State<D: RegionData, G> {
     /// Other idle workers sleep in `wait()` instead of `wait_for()`, eliminating tick-boundary thundering herds.
     timer_leader: Option<Instant>,
     stopping: bool,
+    lost: Vec<Lost>,
+    /// The global region panicked and no longer runs.
+    global_lost: Option<String>,
+    /// A merge or split panicked halfway: no region of this scheduler can be trusted to run.
+    topology_lost: bool,
     scratch: Scratch<D>,
 }
 struct Shared<D: RegionData, G> {
@@ -642,6 +656,7 @@ struct Shared<D: RegionData, G> {
     wake: Condvar,
     /// Tick period in nanoseconds; `/tick rate` changes it while running.
     period_nanos: std::sync::atomic::AtomicU64,
+    on_panic: OnceLock<PanicCallback>,
 }
 enum Work<D, G> {
     Region(RegionId, D, Vec<(ChunkPos, RegionTask<D>)>),
@@ -649,9 +664,44 @@ enum Work<D, G> {
     Global(G, Vec<GlobalTask<G>>),
 }
 
+/// A region that panicked, or the global region.
+#[derive(Debug, Clone)]
+pub struct Lost {
+    /// `None` for the global region.
+    pub region: Option<RegionId>,
+    pub message: String,
+    sections: HashSet<SectionPos>,
+    shift: u32,
+}
+impl Lost {
+    /// Whether the region owned `chunk`.
+    pub fn owned(&self, chunk: ChunkPos) -> bool {
+        self.sections
+            .contains(&SectionPos(chunk.0 >> self.shift, chunk.1 >> self.shift))
+    }
+    /// The lowest and highest chunk of the region.
+    pub fn bounds(&self) -> Option<(ChunkPos, ChunkPos)> {
+        let size = 1 << self.shift;
+        let low = |of: fn(&SectionPos) -> i32| self.sections.iter().map(of).min();
+        let high = |of: fn(&SectionPos) -> i32| self.sections.iter().map(of).max();
+        Some((
+            ChunkPos(low(|s| s.0)? * size, low(|s| s.1)? * size),
+            ChunkPos(
+                high(|s| s.0)? * size + size - 1,
+                high(|s| s.1)? * size + size - 1,
+            ),
+        ))
+    }
+}
+type PanicCallback = Box<dyn Fn(&Lost) + Send + Sync>;
+
 /// Returned ownership after all worker threads have stopped.
 pub struct Shutdown<D, G> {
+    /// The sound regions.
     pub regions: Vec<D>,
+    /// What panicked; the data of those regions is not returned. The damaged global region is
+    /// still in `global`.
+    pub lost: Vec<Lost>,
     pub global: G,
     pub pending_tasks: Vec<(ChunkPos, RegionTask<D>)>,
     pub pending_global_tasks: Vec<GlobalTask<G>>,
@@ -702,10 +752,14 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
                 immediate_ready: VecDeque::new(),
                 timer_leader: None,
                 stopping: false,
+                lost: Vec::new(),
+                global_lost: None,
+                topology_lost: false,
                 scratch: Scratch::default(),
             }),
             wake: Condvar::new(),
             period_nanos: std::sync::atomic::AtomicU64::new(config.period.as_nanos() as u64),
+            on_panic: OnceLock::new(),
         });
         let tick = Arc::new(tick);
         let global_tick = Arc::new(global_tick);
@@ -735,6 +789,11 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
             tick,
             global_tick,
         )
+    }
+    /// Sets what is told, on the worker thread and without a scheduler lock held, that a region
+    /// panicked. Only the first call counts.
+    pub fn on_panic(&self, callback: impl Fn(&Lost) + Send + Sync + 'static) {
+        let _ = self.shared.on_panic.set(Box::new(callback));
     }
     /// Changes the tick period of every region and the global region from the next tick on.
     pub fn set_period(&self, period: Duration) {
@@ -824,8 +883,10 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
     pub fn schedule_global(&self, task: impl FnOnce(&mut G) + Send + 'static) {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
-        s.global_tasks.push(Box::new(task));
-        self.shared.wake.notify_one();
+        if s.global_lost.is_none() {
+            s.global_tasks.push(Box::new(task));
+            self.shared.wake.notify_one();
+        }
     }
     pub fn owner(&self, chunk: ChunkPos) -> Option<RegionId> {
         self.shared.state.lock().topology.owner(chunk)
@@ -907,7 +968,8 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
             self.shared.wake.notify_all();
         }
         for worker in self.workers.drain(..) {
-            worker.join().expect("region worker panicked");
+            // Workers catch the panics of what they run and keep the rest of the state whole.
+            let _ = worker.join();
         }
         let mut s = self.shared.state.lock();
         let mut regions = std::mem::take(&mut s.topology.retired);
@@ -916,11 +978,12 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
             .flatten()
             .collect();
         for (_, mut region) in s.topology.regions.drain() {
-            regions.push(region.data.take().unwrap());
+            regions.extend(region.data.take());
             tasks.append(&mut region.tasks);
         }
         Shutdown {
             regions,
+            lost: std::mem::take(&mut s.lost),
             global: s.global.take().unwrap(),
             pending_tasks: tasks,
             pending_global_tasks: std::mem::take(&mut s.global_tasks),
@@ -929,12 +992,10 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
 }
 fn route<D: RegionData, G>(s: &mut State<D, G>, chunk: ChunkPos, task: RegionTask<D>) {
     if let Some(id) = s.topology.owner(chunk) {
-        s.topology
-            .regions
-            .get_mut(&id)
-            .unwrap()
-            .tasks
-            .push((chunk, task));
+        if !s.topology_lost && !s.lost.iter().any(|lost| lost.region == Some(id)) {
+            let region = s.topology.regions.get_mut(&id).unwrap();
+            region.tasks.push((chunk, task));
+        }
     } else {
         s.parked
             .entry(s.topology.section_of(chunk))
@@ -1181,9 +1242,11 @@ fn worker<D: RegionData, G: Send + 'static>(
                 let now = Instant::now();
                 let mut immediate_work = None;
                 while let Some(id) = s.immediate_ready.pop_front() {
+                    let topology_lost = s.topology_lost;
                     if let Some(r) = s.topology.regions.get_mut(&id) {
                         r.queued_immediate = false;
-                        if r.state == RegionState::Ready
+                        if !topology_lost
+                            && r.state == RegionState::Ready
                             && r.data.is_some()
                             && !r.tasks.is_empty()
                             && r.next_tick > now
@@ -1206,12 +1269,19 @@ fn worker<D: RegionData, G: Send + 'static>(
                     continue;
                 };
                 let valid = match id {
-                    Some(id) => s.topology.regions.get(&id).is_some_and(|r| {
-                        r.generation == generation
-                            && r.data.is_some()
-                            && r.state == RegionState::Ready
-                    }),
-                    None => s.global.is_some() && generation == s.global_generation,
+                    Some(id) => {
+                        !s.topology_lost
+                            && s.topology.regions.get(&id).is_some_and(|r| {
+                                r.generation == generation
+                                    && r.data.is_some()
+                                    && r.state == RegionState::Ready
+                            })
+                    }
+                    None => {
+                        s.global_lost.is_none()
+                            && s.global.is_some()
+                            && generation == s.global_generation
+                    }
                 };
                 if !valid {
                     s.deadlines.pop();
@@ -1259,14 +1329,14 @@ fn worker<D: RegionData, G: Send + 'static>(
         let started = Instant::now();
         match work {
             Work::Region(id, mut data, tasks) => {
-                if !tasks.is_empty() {
-                    data.before_tasks();
-                    for (_, task) in tasks {
-                        task(&mut data);
-                    }
-                    data.after_tasks();
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    run_tasks(&mut data, tasks);
+                    tick(&mut data);
+                }));
+                if let Err(panic) = ran {
+                    lose_region(&shared, id, data, &*panic);
+                    continue;
                 }
-                tick(&mut data);
                 let now = Instant::now();
                 let mut s = shared.state.lock();
                 let r = s.topology.regions.get_mut(&id).unwrap();
@@ -1293,21 +1363,21 @@ fn worker<D: RegionData, G: Send + 'static>(
                     .count() as f64
                     / 5.0;
                 r.stats.tps_1m = r.ticks.len() as f64 / 60.0;
-                finish_region_safe_point(&mut s, &shared, id);
+                reach_safe_point(s, &shared, id);
             }
             Work::ImmediateRegion(id, mut data, tasks) => {
-                if !tasks.is_empty() {
-                    data.before_tasks();
-                    for (_, task) in tasks {
-                        task(&mut data);
-                    }
-                    data.after_tasks();
+                let ran = catch_unwind(AssertUnwindSafe(|| run_tasks(&mut data, tasks)));
+                if let Err(panic) = ran {
+                    lose_region(&shared, id, data, &*panic);
+                    continue;
                 }
                 let mut s = shared.state.lock();
                 let r = s.topology.regions.get_mut(&id).unwrap();
                 r.data = Some(data);
                 r.state = RegionState::Ready;
-                finish_region_safe_point(&mut s, &shared, id);
+                let Some(mut s) = reach_safe_point(s, &shared, id) else {
+                    continue;
+                };
                 if s.topology
                     .regions
                     .get(&id)
@@ -1318,12 +1388,27 @@ fn worker<D: RegionData, G: Send + 'static>(
                 }
             }
             Work::Global(mut data, tasks) => {
-                for task in tasks {
-                    task(&mut data);
-                }
-                global_tick(&mut data);
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    for task in tasks {
+                        task(&mut data);
+                    }
+                    global_tick(&mut data);
+                }));
                 let mut s = shared.state.lock();
                 s.global = Some(data);
+                if let Err(panic) = ran {
+                    let lost = Lost {
+                        region: None,
+                        message: panic_message(&*panic),
+                        sections: HashSet::new(),
+                        shift: s.topology.shift,
+                    };
+                    s.global_lost = Some(lost.message.clone());
+                    let dropped = std::mem::take(&mut s.global_tasks);
+                    report(&shared, s, lost);
+                    drop(dropped);
+                    continue;
+                }
                 s.global_generation += 1;
                 let entry = Reverse((s.global_next, s.global_generation, None));
                 s.deadlines.push(entry);
@@ -1331,6 +1416,97 @@ fn worker<D: RegionData, G: Send + 'static>(
             }
         }
     }
+}
+
+fn run_tasks<D: RegionData>(data: &mut D, tasks: Vec<(ChunkPos, RegionTask<D>)>) {
+    if !tasks.is_empty() {
+        data.before_tasks();
+        for (_, task) in tasks {
+            task(data);
+        }
+        data.after_tasks();
+    }
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_owned())
+}
+
+/// Records a loss and tells the owner of the scheduler, with the lock released.
+fn report<D: RegionData, G>(shared: &Shared<D, G>, mut s: MutexGuard<'_, State<D, G>>, lost: Lost) {
+    s.lost.push(lost.clone());
+    // This worker may have been the one to wait for the next deadline.
+    shared.wake.notify_all();
+    drop(s);
+    if let Some(callback) = shared.on_panic.get() {
+        let _ = catch_unwind(AssertUnwindSafe(|| callback(&lost)));
+    }
+}
+
+/// Retires region `id`, which panicked while it held `data`. It stays in the state `Ticking`
+/// without its data, so nothing picks it up or merges with it.
+fn lose_region<D: RegionData, G>(
+    shared: &Shared<D, G>,
+    id: RegionId,
+    data: D,
+    panic: &(dyn std::any::Any + Send),
+) {
+    let mut s = shared.state.lock();
+    let shift = s.topology.shift;
+    let region = s.topology.regions.get_mut(&id).unwrap();
+    let lost = Lost {
+        region: Some(id),
+        message: panic_message(panic),
+        sections: region.sections.clone(),
+        shift,
+    };
+    let dropped = std::mem::take(&mut region.tasks);
+    report(shared, s, lost);
+    // Damaged data can panic again while it is dropped.
+    let _ = catch_unwind(AssertUnwindSafe(|| drop((dropped, data))));
+}
+
+/// [`finish_region_safe_point`]; `None` when merging or splitting the data panicked. The regions
+/// involved are half changed then, so all of the scheduler's regions stop.
+fn reach_safe_point<'a, D: RegionData, G>(
+    mut s: MutexGuard<'a, State<D, G>>,
+    shared: &'a Shared<D, G>,
+    id: RegionId,
+) -> Option<MutexGuard<'a, State<D, G>>> {
+    let involved: Vec<RegionId> = {
+        let region = &s.topology.regions[&id];
+        region.merge_from.iter().copied().chain([id]).collect()
+    };
+    let first_new = s.topology.next_id;
+    let sections = (involved.iter())
+        .flat_map(|region| s.topology.regions[region].sections.iter().copied())
+        .collect();
+    let safe_point = AssertUnwindSafe(|| finish_region_safe_point(&mut s, shared, id));
+    let Err(panic) = catch_unwind(safe_point) else {
+        return Some(s);
+    };
+    s.topology_lost = true;
+    let mut damaged = Vec::new();
+    // Pieces split off before the panic belong to it too.
+    for (region_id, region) in &mut s.topology.regions {
+        if involved.contains(region_id) || *region_id >= first_new {
+            region.state = RegionState::Ticking;
+            damaged.push((region.data.take(), std::mem::take(&mut region.tasks)));
+        }
+    }
+    let lost = Lost {
+        region: Some(id),
+        message: panic_message(&*panic),
+        sections,
+        shift: s.topology.shift,
+    };
+    report(shared, s, lost);
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(damaged)));
+    None
 }
 
 fn finish_region_safe_point<D: RegionData, G>(
@@ -1674,4 +1850,142 @@ fn concurrent_multi_region_split_merge_and_task_routing_stress() {
         "all 200 cross-region tasks must execute across live merges and splits"
     );
     assert!(ticks.load(Ordering::Relaxed) > 0);
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[derive(Default)]
+    struct Fragile {
+        ticks: usize,
+        panic_on_merge: bool,
+    }
+    impl RegionData for Fragile {
+        fn merge(&mut self, other: Self) {
+            assert!(!self.panic_on_merge && !other.panic_on_merge, "bad merge");
+            self.ticks += other.ticks;
+        }
+        fn split(&mut self, _: &HashSet<SectionPos>) -> Self {
+            Self::default()
+        }
+    }
+
+    fn fragile() -> (Scheduler<Fragile, usize>, std::sync::mpsc::Receiver<Lost>) {
+        let scheduler = Scheduler::with_config(
+            Regionizer::new(4, 1),
+            0,
+            SchedulerConfig {
+                threads: 2,
+                period: Duration::from_millis(1),
+                ..SchedulerConfig::default()
+            },
+            |region: &mut Fragile| region.ticks += 1,
+            |global| *global += 1,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler.on_panic(move |lost| tx.send(lost.clone()).unwrap());
+        (scheduler, rx)
+    }
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_panicking_region_is_lost_and_the_others_go_on() {
+        let (scheduler, panics) = fragile();
+        let (bad, good) = (ChunkPos(0, 0), ChunkPos(1000, 1000));
+        scheduler.add_chunks([bad, good]);
+        for immediate in [false, true] {
+            // The second time, the region of `bad` is already lost and the task is dropped.
+            let task = |_: &mut Fragile| panic!("tick {}", 7);
+            if immediate {
+                scheduler.schedule_immediate_at_chunk(bad, task);
+            } else {
+                scheduler.schedule_at_chunk(bad, task);
+                let lost = panics.recv_timeout(SOON).unwrap();
+                assert_eq!(lost.message, "tick 7");
+                assert!(lost.owned(bad) && lost.owned(ChunkPos(15, 15)) && !lost.owned(good));
+                assert_eq!(lost.bounds(), Some((bad, ChunkPos(15, 15))));
+            }
+        }
+        // Whoever waits for an answer from the lost region hears that there is none.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        scheduler.schedule_at_chunk(bad, move |_| tx.send(()).unwrap());
+        assert!(rx.recv_timeout(SOON).is_err());
+        // A neighbour that would merge with it, and a removal, do no harm.
+        scheduler.add_chunk(ChunkPos(16, 0));
+        scheduler.remove_chunk(bad);
+        for chunk in [good, good] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scheduler.schedule_at_chunk(chunk, move |region| tx.send(region.ticks).unwrap());
+            rx.recv_timeout(SOON).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler.schedule_global(move |global| tx.send(*global).unwrap());
+        rx.recv_timeout(SOON).unwrap();
+        let shutdown = scheduler.shutdown();
+        assert_eq!(shutdown.lost.len(), 1);
+        assert!(shutdown.regions.iter().any(|region| region.ticks > 0));
+    }
+
+    #[test]
+    fn a_panicking_tick_and_an_immediate_task_are_caught() {
+        let (scheduler, panics) = fragile();
+        scheduler.add_chunk(ChunkPos(0, 0));
+        scheduler.schedule_immediate_at_chunk(ChunkPos(0, 0), |_| panic!("now"));
+        assert_eq!(panics.recv_timeout(SOON).unwrap().message, "now");
+        let shutdown = scheduler.shutdown();
+        assert!(shutdown.regions.is_empty());
+
+        let ticking = Scheduler::new(
+            Regionizer::new(4, 1),
+            (),
+            1,
+            |_: &mut Fragile| panic!("in the tick"),
+            |_| {},
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        ticking.on_panic(move |lost| tx.send(lost.message.clone()).unwrap());
+        ticking.add_chunk(ChunkPos(0, 0));
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), "in the tick");
+        assert_eq!(ticking.shutdown().lost.len(), 1);
+    }
+
+    #[test]
+    fn a_panicking_global_region_leaves_the_regions_running() {
+        let (scheduler, panics) = fragile();
+        scheduler.add_chunk(ChunkPos(0, 0));
+        scheduler.schedule_global(|_| panic!("chat"));
+        let lost = panics.recv_timeout(SOON).unwrap();
+        assert_eq!((lost.region, lost.message.as_str()), (None, "chat"));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        scheduler.schedule_global(move |_| tx.send(()).unwrap());
+        assert!(rx.recv_timeout(SOON).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler.schedule_at_chunk(ChunkPos(0, 0), move |_| tx.send(()).unwrap());
+        rx.recv_timeout(SOON).unwrap();
+        assert_eq!(scheduler.shutdown().regions.len(), 1);
+    }
+
+    #[test]
+    fn a_panicking_merge_stops_the_regions_and_names_the_chunks() {
+        let (scheduler, panics) = fragile();
+        scheduler.add_chunk(ChunkPos(0, 0));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        // While the region is busy, its new neighbour has to wait for the safe point.
+        scheduler.schedule_at_chunk(ChunkPos(0, 0), move |region| {
+            region.panic_on_merge = true;
+            started_tx.send(()).unwrap();
+            let _ = rx.recv_timeout(SOON);
+        });
+        started.recv_timeout(SOON).unwrap();
+        scheduler.add_chunk(ChunkPos(16, 0));
+        let _ = tx.send(());
+        let lost = panics.recv_timeout(SOON).unwrap();
+        assert_eq!(lost.message, "bad merge");
+        assert!(lost.owned(ChunkPos(0, 0)) && lost.owned(ChunkPos(16, 0)));
+        assert!(scheduler.shutdown().regions.is_empty());
+    }
 }

@@ -97,6 +97,12 @@ chat-per-second = 1.0
 command-burst = 10
 command-per-second = 1.0
 action = "kick"
+# 종류를 가리지 않은 패킷 수와 그 크기(바이트)의 한도입니다. 넘으면 action과 관계없이 연결을 끊습니다.
+# 막 접속한 연결은 1초 분량만 갖고 시작해서 burst까지 차오릅니다.
+packet-burst = 3500
+packet-per-second = 500.0
+byte-burst = 16777216
+byte-per-second = 4194304.0
 
 # 임베디드 JVM 플러그인 호스트 (Plugin B, Lane 1). 기본값은 비활성화이며, 이때 JVM을
 # 시작하지 않고 plugins 디렉터리도 읽지 않습니다. 활성화 전에

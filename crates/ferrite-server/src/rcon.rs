@@ -73,11 +73,9 @@ async fn read_packet(stream: &mut TcpStream) -> std::io::Result<(i32, i32, Strin
     }
     let mut payload = vec![0u8; len as usize];
     stream.read_exact(&mut payload).await?;
-    let req_id = i32::from_le_bytes(payload[0..4].try_into().unwrap());
-    let kind = i32::from_le_bytes(payload[4..8].try_into().unwrap());
-    let body_end = payload.len().saturating_sub(2);
-    let body = String::from_utf8_lossy(&payload[8..body_end]).into_owned();
-    Ok((req_id, kind, body))
+    ferrite_net::rcon::parse_payload(&payload).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated RCON packet")
+    })
 }
 
 async fn write_packet(

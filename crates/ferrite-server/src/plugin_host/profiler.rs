@@ -170,6 +170,22 @@ impl ServerHooks for ProfiledHooks {
         self.inner.tell(event, data);
     }
 
+    fn has_inbound_packet_listeners(&self) -> bool {
+        self.inner.has_inbound_packet_listeners()
+    }
+
+    fn packet_inbound(&self, id: Uuid, packet_id: i32, payload: &[u8]) -> Result<bool, Error> {
+        self.inner.packet_inbound(id, packet_id, payload)
+    }
+
+    fn has_outbound_packet_listeners(&self) -> bool {
+        self.inner.has_outbound_packet_listeners()
+    }
+
+    fn packet_outbound(&self, id: Uuid, packet_id: i32, payload: &[u8]) -> Result<bool, Error> {
+        self.inner.packet_outbound(id, packet_id, payload)
+    }
+
     fn player_joined(&self, id: Uuid, name: &str) -> Result<(), Error> {
         self.inner.player_joined(id, name)
     }

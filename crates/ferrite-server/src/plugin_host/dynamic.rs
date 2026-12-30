@@ -812,6 +812,10 @@ impl ServerHooks for DynamicPluginHooks {
         Ok(self.manager.dispatch_packet_inbound(id, packet_id, payload))
     }
 
+    fn has_outbound_packet_listeners(&self) -> bool {
+        self.manager.has_outbound_packet_listeners()
+    }
+
     fn packet_outbound(&self, id: Uuid, packet_id: i32, payload: &[u8]) -> Result<bool, Error> {
         Ok(self
             .manager

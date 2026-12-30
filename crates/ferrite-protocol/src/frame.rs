@@ -168,6 +168,8 @@ impl FrameEncoder {
 
 #[derive(Default)]
 pub struct FrameDecoder {
+    /// Replaces [`MAX_FRAME_LEN`] when `Some`.
+    max_frame: Option<usize>,
     buf: Vec<u8>,
     cursor: usize,
     threshold: Option<usize>,
@@ -178,6 +180,16 @@ pub struct FrameDecoder {
 }
 
 impl FrameDecoder {
+    /// Refuses frames above `limit` bytes instead of above [`MAX_FRAME_LEN`]: what a client may
+    /// make the server buffer, inflated or not, before anyone knows who it is.
+    pub fn set_max_frame(&mut self, limit: Option<usize>) {
+        self.max_frame = limit;
+    }
+
+    fn max_frame(&self) -> usize {
+        self.max_frame.unwrap_or(MAX_FRAME_LEN)
+    }
+
     pub fn set_compression(&mut self, threshold: Option<usize>) {
         self.threshold = threshold;
     }
@@ -218,7 +230,7 @@ impl FrameDecoder {
         };
         let len =
             usize::try_from(len).map_err(|_| DecodeError::Invalid("negative frame length"))?;
-        if len > MAX_FRAME_LEN {
+        if len > self.max_frame() {
             return Err(DecodeError::Invalid("frame too large"));
         }
         if unread.len() < header + len {
@@ -273,7 +285,7 @@ impl FrameDecoder {
         };
         let len =
             usize::try_from(len).map_err(|_| DecodeError::Invalid("negative frame length"))?;
-        if len > MAX_FRAME_LEN {
+        if len > self.max_frame() {
             return Err(DecodeError::Invalid("frame too large"));
         }
         if unread.len() < header + len {
@@ -298,7 +310,7 @@ impl FrameDecoder {
         }
         let data_len =
             usize::try_from(data_len).map_err(|_| DecodeError::Invalid("negative data length"))?;
-        if data_len > MAX_UNCOMPRESSED_LEN {
+        if data_len > self.max_frame.unwrap_or(MAX_UNCOMPRESSED_LEN) {
             return Err(DecodeError::Invalid("decompressed packet too large"));
         }
         // Reject an impossible declared size before allocating it: a six-byte frame
@@ -345,7 +357,7 @@ impl FrameDecoder {
         };
         let len =
             usize::try_from(len).map_err(|_| DecodeError::Invalid("negative frame length"))?;
-        if self.threshold.is_none() || len > MAX_FRAME_LEN || unread.len() < header + len {
+        if self.threshold.is_none() || len > self.max_frame() || unread.len() < header + len {
             return self.next_frame_ref();
         }
         let end = header + len;

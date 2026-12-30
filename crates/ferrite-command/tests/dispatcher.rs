@@ -489,3 +489,14 @@ fn suggester_kind_is_kept() {
         "minecraft:summonable_entities"
     );
 }
+
+#[test]
+fn an_endless_chain_is_refused_and_a_long_one_runs() {
+    let d = dispatcher(&Log::default());
+    let chain = |parts: usize| format!("{}give stick", "execute run ".repeat(parts));
+    assert_eq!(d.execute(&chain(256), player("A", 0)).unwrap(), 1);
+    for parts in [257, 2700] {
+        assert!(d.execute(&chain(parts), player("A", 0)).is_err());
+        assert!(d.suggest(&chain(parts), player("A", 0)).texts().is_empty());
+    }
+}

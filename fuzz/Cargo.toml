@@ -1,0 +1,106 @@
+[package]
+name = "ferrite-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ferrite-command = { path = "../crates/ferrite-command" }
+ferrite-item = { path = "../crates/ferrite-item", features = ["protocol"] }
+ferrite-nbt = { path = "../crates/ferrite-nbt" }
+ferrite-net = { path = "../crates/ferrite-net" }
+ferrite-protocol = { path = "../crates/ferrite-protocol" }
+ferrite-world = { path = "../crates/ferrite-world" }
+hmac = "0.12"
+sha2 = "0.10"
+tempfile = "3"
+
+# Outside the main workspace: cargo-fuzz needs a nightly compiler and flags of its own.
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "play"
+path = "fuzz_targets/play.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login"
+path = "fuzz_targets/login.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nbt"
+path = "fuzz_targets/nbt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snbt"
+path = "fuzz_targets/snbt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "item"
+path = "fuzz_targets/item.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "command"
+path = "fuzz_targets/command.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anvil"
+path = "fuzz_targets/anvil.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fworld"
+path = "fuzz_targets/fworld.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rcon"
+path = "fuzz_targets/rcon.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forwarding"
+path = "fuzz_targets/forwarding.rs"
+test = false
+doc = false
+bench = false

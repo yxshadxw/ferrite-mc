@@ -21,6 +21,10 @@ pub struct ParseResults<S> {
     pub errors: Vec<(NodeId, CommandSyntaxError)>,
 }
 
+/// How many parts such as `as` and `run` one command may chain. Each takes a level of the stack,
+/// and a line of 32,767 characters has room for more than the stack of a thread does.
+const MAX_REDIRECTS: usize = 256;
+
 impl<S> ParseResults<S> {
     /// Whether the whole input was consumed.
     pub fn is_complete(&self) -> bool {
@@ -573,7 +577,7 @@ impl<S: Clone> CommandDispatcher<S> {
         let input: Arc<str> = input.into();
         let reader = StringReader::new(input.clone());
         let context = CommandContext::new(source, input, ROOT, 0);
-        self.parse_nodes(ROOT, &reader, context)
+        self.parse_nodes(ROOT, &reader, context, 0)
     }
 
     fn parse_nodes(
@@ -581,6 +585,7 @@ impl<S: Clone> CommandDispatcher<S> {
         node: NodeId,
         original: &StringReader,
         context_so_far: CommandContext<S>,
+        redirects: usize,
     ) -> ParseResults<S> {
         let mut errors = Vec::new();
         let mut potentials: Vec<ParseResults<S>> = Vec::new();
@@ -609,13 +614,21 @@ impl<S: Clone> CommandDispatcher<S> {
             if reader.can_read_chars(if redirect.is_none() { 2 } else { 1 }) {
                 reader.skip();
                 if let Some(target) = redirect {
+                    if redirects == MAX_REDIRECTS {
+                        // What is left counts as an argument nobody knows.
+                        return ParseResults {
+                            context,
+                            reader,
+                            errors: Vec::new(),
+                        };
+                    }
                     let child_context = CommandContext::new(
                         context_so_far.source.clone(),
                         context_so_far.input.clone(),
                         target,
                         reader.cursor(),
                     );
-                    let parse = self.parse_nodes(target, &reader, child_context);
+                    let parse = self.parse_nodes(target, &reader, child_context, redirects + 1);
                     context.child = Some(Box::new(parse.context));
                     return ParseResults {
                         context,
@@ -623,7 +636,7 @@ impl<S: Clone> CommandDispatcher<S> {
                         errors: parse.errors,
                     };
                 }
-                potentials.push(self.parse_nodes(child, &reader, context));
+                potentials.push(self.parse_nodes(child, &reader, context, redirects));
             } else {
                 potentials.push(ParseResults {
                     context,
@@ -817,7 +830,7 @@ impl<S: Clone> CommandDispatcher<S> {
     /// cursor is in, with its input truncated at the cursor.
     pub fn completion_suggestions(&self, parse: &ParseResults<S>, cursor: usize) -> Suggestions {
         let full = parse.reader.string();
-        let cursor = cursor.min(full.len());
+        let cursor = full.floor_char_boundary(cursor);
         let (parent, start, level) = find_suggestion_context(&parse.context, cursor);
         let start = start.min(cursor);
         let truncated = &full[..cursor];

@@ -1582,6 +1582,7 @@ dependencies = [
  "ferrite-worldgen",
  "flate2",
  "getrandom 0.4.3",
+ "libc",
  "libmimalloc-sys",
  "md5",
  "mimalloc",
