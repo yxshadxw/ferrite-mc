@@ -1146,16 +1146,6 @@ pub(super) fn load(
     )
 }
 
-/// Loads the recipe book on a background thread so cold boot is not blocked and the first
-/// crafting click does not stall a region tick.
-pub fn preload() {
-    let _ = std::thread::Builder::new()
-        .name("ferrite-crafting-recipes".into())
-        .spawn(|| {
-            super::packs::current().recipes();
-        });
-}
-
 /// The recipe id a crafting grid matches, for `crafter_recipe_crafted`.
 pub fn crafter_recipe(grid: &[ItemStack], width: usize) -> Option<String> {
     if width == 0 || !grid.len().is_multiple_of(width) {

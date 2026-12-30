@@ -3778,8 +3778,7 @@ async fn run(
                   GameMessage::Joined{session,uuid,name,properties,address,dimension_type,biome,view_distance,online_mode,secure_chat,chat_type,chat_visibility,max_players,outbound}=>{
                     static GAMEPLAY_PRELOAD: std::sync::Once = std::sync::Once::new();
                     GAMEPLAY_PRELOAD.call_once(|| {
-                        drops::preload();
-                        crafting::preload();
+                        packs::preload();
                         recipe_unlock::preload();
                     });
                     server_view_distances.insert(uuid, view_distance);
