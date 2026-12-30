@@ -213,14 +213,6 @@ pub(super) fn roll_stacks_of(
     table.roll_stacks(context, &mut LootRng(&mut rng))
 }
 
-/// Loads the loot tables off the tick threads, so the first broken block does not stall its
-/// region while they parse.
-pub fn preload() {
-    std::thread::spawn(|| {
-        tables();
-    });
-}
-
 /// Adapts the entity RNG to loot evaluation.
 pub(super) struct LootRng<'a>(pub(super) &'a mut ferrite_entity::Rng);
 

@@ -541,7 +541,7 @@ impl FlatRTree {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum RTreeNode {
     Leaf {
         bounds: [Parameter; 7],
@@ -583,12 +583,6 @@ fn midpoint(p: Parameter) -> i64 {
     (quantize(p.min) + quantize(p.max)) / 2
 }
 
-/// `Climate.RTree.lambda$build$0`: the sort key when a node has `maxChildren` or fewer children.
-fn abs_midpoint_sum(node: &RTreeNode, dims: usize) -> i64 {
-    let bounds = node.bounds();
-    (0..dims).map(|d| midpoint(bounds[d]).abs()).sum()
-}
-
 /// `Climate.RTree.cost`: the total span of a node's parameter space.
 fn parameter_space_cost(bounds: &[Parameter; 7]) -> i64 {
     bounds
@@ -624,64 +618,70 @@ fn subtree(children: Vec<RTreeNode>) -> RTreeNode {
     }
 }
 
-/// `Climate.RTree.bucketize`: split the sorted nodes into buckets of
-/// `maxChildren^floor(log_maxChildren(n - 0.01))` nodes.
-fn bucketize(nodes: &[RTreeNode], max_children: usize) -> Vec<RTreeNode> {
-    let max = max_children as f64;
-    let size = max.powf(((nodes.len() as f64 - 0.01).ln() / max.ln()).floor()) as usize;
-    let size = size.max(1);
-    let mut buckets = Vec::new();
-    let mut bucket = Vec::new();
-    for node in nodes {
-        bucket.push(node.clone());
-        if bucket.len() >= size {
-            buckets.push(subtree(std::mem::take(&mut bucket)));
-        }
-    }
-    if !bucket.is_empty() {
-        buckets.push(subtree(bucket));
-    }
-    buckets
+/// Only the winning split needs owned children. Sort references to the leaves,
+/// keeping the quantised keys out of the comparator.
+struct BuildLeaf {
+    point: ParameterPoint,
+    id: u32,
+    keys: [i64; RTREE_DIMS],
 }
 
-/// `Climate.RTree.build`: the exact split that fixes the child order the nearest-neighbour search
-/// walks, and with it the biome an exact distance tie resolves to.
-fn build_node(dims: usize, mut nodes: Vec<RTreeNode>, max_children: usize) -> RTreeNode {
-    assert!(!nodes.is_empty(), "need at least one child to build a node");
-    if nodes.len() == 1 {
-        return nodes.pop().unwrap();
-    }
-    if nodes.len() <= max_children {
-        nodes.sort_by_key(|node| abs_midpoint_sum(node, dims));
-        return subtree(nodes);
-    }
-    let mut best_cost = i64::MAX;
-    let mut best_dim = 0usize;
-    let mut best_buckets: Vec<RTreeNode> = Vec::new();
-    for dim in 0..dims {
-        sort_cyclic(&mut nodes, dims, dim, false);
-        let buckets = bucketize(&nodes, max_children);
-        let cost: i64 = buckets
+fn build_node(nodes: &mut [&BuildLeaf]) -> RTreeNode {
+    if nodes.len() <= RTREE_MAX_CHILDREN {
+        nodes.sort_by_key(|leaf| leaf.keys.iter().map(|v| v.abs()).sum::<i64>());
+        let mut children: Vec<_> = nodes
             .iter()
-            .map(|bucket| parameter_space_cost(bucket.bounds()))
-            .sum();
-        if best_cost > cost {
+            .map(|leaf| RTreeNode::Leaf {
+                bounds: leaf.point.as_array(),
+                entries: vec![(leaf.point, leaf.id)],
+            })
+            .collect();
+        return if children.len() == 1 {
+            children.pop().unwrap()
+        } else {
+            subtree(children)
+        };
+    }
+
+    // Start with the last cyclic order. A stable sort by the preceding
+    // dimension moves just that key to the front, retaining all tie breaks.
+    let last = RTREE_DIMS - 1;
+    nodes.sort_by(|a, b| {
+        a.keys[last]
+            .cmp(&b.keys[last])
+            .then_with(|| a.keys.cmp(&b.keys))
+    });
+    let max = RTREE_MAX_CHILDREN as f64;
+    let size = max.powf(((nodes.len() as f64 - 0.01).ln() / max.ln()).floor()) as usize;
+    let mut best_cost = i64::MAX;
+    let mut best_dim = last;
+    let mut best = Vec::with_capacity(nodes.len());
+    for dim in (0..RTREE_DIMS).rev() {
+        if dim != last {
+            nodes.sort_by_key(|leaf| leaf.keys[dim]);
+        }
+        let cost = nodes
+            .chunks(size)
+            .map(|bucket| {
+                let mut bounds = bucket[0].point.as_array();
+                for leaf in &bucket[1..] {
+                    for (p, other) in bounds.iter_mut().zip(leaf.point.as_array()) {
+                        *p = p.union(other);
+                    }
+                }
+                parameter_space_cost(&bounds)
+            })
+            .sum::<i64>();
+        // The original ascending scan keeps the lowest dimension on a tie.
+        if cost <= best_cost {
             best_cost = cost;
             best_dim = dim;
-            best_buckets = buckets;
+            best.clear();
+            best.extend_from_slice(nodes);
         }
     }
-    // Vanilla re-sorts the winning buckets with `abs(midpoint)` before rebuilding them.
-    sort_cyclic(&mut best_buckets, dims, best_dim, true);
-    let children: Vec<RTreeNode> = best_buckets
-        .into_iter()
-        .map(|bucket| {
-            let RTreeNode::Branch { children, .. } = bucket else {
-                unreachable!("bucketize only builds subtrees")
-            };
-            build_node(dims, children, max_children)
-        })
-        .collect();
+    let mut children: Vec<_> = best.chunks_mut(size).map(build_node).collect();
+    sort_cyclic(&mut children, RTREE_DIMS, best_dim, true);
     subtree(children)
 }
 
@@ -689,14 +689,15 @@ fn build_rtree(entries: Vec<(ParameterPoint, u32)>) -> Option<RTreeNode> {
     if entries.is_empty() {
         return None;
     }
-    let leaves: Vec<RTreeNode> = entries
+    let leaves: Vec<_> = entries
         .into_iter()
-        .map(|(point, id)| RTreeNode::Leaf {
-            bounds: point.as_array(),
-            entries: vec![(point, id)],
+        .map(|(point, id)| BuildLeaf {
+            keys: point.as_array().map(midpoint),
+            point,
+            id,
         })
         .collect();
-    Some(build_node(RTREE_DIMS, leaves, RTREE_MAX_CHILDREN))
+    Some(build_node(&mut leaves.iter().collect::<Vec<_>>()))
 }
 
 /// Horizontal identity of a parameter box (all channels except depth), used to match the
@@ -761,7 +762,11 @@ impl MultiNoiseBiomeSource {
             let fast = (!zero_keys.is_empty() && zero_keys == surface_keys).then_some(caves);
             (
                 build_rtree(zero_entries).map(|n| Box::new(FlatRTree::from_node(&n))),
-                build_rtree(non_zero_entries).map(|n| Box::new(FlatRTree::from_node(&n))),
+                if fast.is_some() {
+                    None
+                } else {
+                    build_rtree(non_zero_entries).map(|n| Box::new(FlatRTree::from_node(&n)))
+                },
                 fast,
             )
         } else {
@@ -1169,6 +1174,66 @@ mod tests {
             (point(0.0, 0.5, 0.375), 13),
             (point(-0.5, 0.0, 0.175), 14),
         ]
+    }
+
+    #[test]
+    fn split_order_matches_independent_cyclic_sorts() {
+        // Full cyclic comparisons, in ascending axis order as in the original builder.
+        fn reference(mut nodes: Vec<RTreeNode>) -> RTreeNode {
+            if nodes.len() == 1 {
+                return nodes.pop().unwrap();
+            }
+            if nodes.len() <= RTREE_MAX_CHILDREN {
+                nodes.sort_by_key(|n| n.bounds().iter().map(|&p| midpoint(p).abs()).sum::<i64>());
+                return subtree(nodes);
+            }
+            let mut size = 1;
+            while size * RTREE_MAX_CHILDREN < nodes.len() {
+                size *= RTREE_MAX_CHILDREN;
+            }
+            let (_, mut buckets, dim) = (0..RTREE_DIMS)
+                .map(|d| {
+                    sort_cyclic(&mut nodes, RTREE_DIMS, d, false);
+                    let buckets: Vec<_> = nodes.chunks(size).map(|c| subtree(c.to_vec())).collect();
+                    let cost = buckets
+                        .iter()
+                        .map(|b| parameter_space_cost(b.bounds()))
+                        .sum::<i64>();
+                    (cost, buckets, d)
+                })
+                .min_by_key(|b| b.0)
+                .unwrap();
+            sort_cyclic(&mut buckets, RTREE_DIMS, dim, true);
+            subtree(
+                buckets
+                    .into_iter()
+                    .map(|b| match b {
+                        RTreeNode::Branch { children, .. } => reference(children),
+                        _ => unreachable!(),
+                    })
+                    .collect(),
+            )
+        }
+
+        let points = nether_parameter_points();
+        let entries: Vec<_> = (0..763)
+            .map(|id| {
+                let mut p = points[id % points.len()].0;
+                p.weirdness = Parameter::span(-0.3, (id % 13) as f32 / 20.0);
+                p.depth = Parameter::point((id % 2) as f32);
+                (p, id as u32)
+            })
+            .collect();
+        let expected = reference(
+            entries
+                .iter()
+                .map(|&(p, id)| RTreeNode::Leaf {
+                    bounds: p.as_array(),
+                    entries: vec![(p, id)],
+                })
+                .collect(),
+        );
+        assert_eq!(build_rtree(entries).unwrap(), expected);
     }
 
     /// Regression: vanilla `Climate.RTree` orders a node of at most 19 entries by the sum of its

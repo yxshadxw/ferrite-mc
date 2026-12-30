@@ -1690,6 +1690,8 @@ pub struct RustGenerator {
     claimed_decorations: ClaimedJobs,
     /// What the chunks being generated wait for (see `decorate_around`).
     missing_work: parking_lot::Mutex<Vec<Arc<MissingWork>>>,
+    // The spawn search asks for just one chunk at a time, before any players join.
+    preparing_spawn: AtomicBool,
     /// Terrain built for a neighbour's ore step, kept for the chunk's own `generate`.
     prebuilt: ShardedMap<(Dimension, i32, i32), Prebuilt>,
     /// Which chunks are generated, a bit each by 8×8 chunks (see `forget_finished`).
@@ -3695,6 +3697,7 @@ impl RustGenerator {
             claimed_terrain: ShardedMap::new(4096),
             claimed_decorations: ShardedMap::new(8192),
             missing_work: parking_lot::Mutex::new(Vec::new()),
+            preparing_spawn: AtomicBool::new(false),
             // Entries are tiny; room for the loaded area of a few hundred spread-out players.
             structure_boxes: ShardedMap::new(65536),
             prebuilt: ShardedMap::new(2048),
@@ -4048,9 +4051,30 @@ impl RustGenerator {
             decorations: parking_lot::Mutex::new(missing),
             unclaimed_terrain: AtomicBool::new(true),
         });
+        // With no neighbouring requests, the normal work sharing loop would
+        // run the entire dependency graph on the single loading worker.
+        if self.preparing_spawn.load(Ordering::Relaxed)
+            && self.preparing_spawn.swap(false, Ordering::Relaxed)
+        {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(6);
+            return std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new()
+                        .spawn_scoped(scope, || while self.do_missing_work(&work) {});
+                }
+                self.finish_decorations(&work);
+            });
+        }
         let _shared = SharedWork::new(&self.missing_work, Arc::clone(&work));
+        self.finish_decorations(&work);
+    }
+
+    fn finish_decorations(&self, work: &Arc<MissingWork>) {
+        let dimension = work.dimension;
         loop {
-            if self.do_missing_work(&work) {
+            if self.do_missing_work(work) {
                 continue;
             }
             // The first one left has the earliest turn: whoever runs it is not waiting for us.
@@ -4060,7 +4084,7 @@ impl RustGenerator {
             let others = self.missing_work.lock().clone();
             if !others
                 .iter()
-                .any(|other| !Arc::ptr_eq(other, &work) && self.do_missing_work(other))
+                .any(|other| !Arc::ptr_eq(other, work) && self.do_missing_work(other))
             {
                 self.decoration(dimension, first);
             }
@@ -5436,6 +5460,7 @@ impl ChunkGenerator for RustGenerator {
     }
 
     fn spawn_origin(&self, dimension: Dimension) -> (i32, i32) {
+        self.preparing_spawn.store(true, Ordering::Relaxed);
         self.generator_for(dimension).spawn_origin()
     }
 
@@ -7635,6 +7660,24 @@ mod tests {
             Some(u32::from(gravel)),
             "deep gravel vein"
         );
+    }
+
+    #[test]
+    fn parallel_spawn_keeps_the_serial_chunk() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
+        let make = || RustGenerator::with_vanilla_data(0, Arc::clone(&registry), &base);
+        let dim = Dimension::Overworld;
+        let parallel = make();
+        let (x, z) = parallel.spawn_origin(dim);
+        let generate = |g: &RustGenerator| {
+            let chunk = g.generate(dim, x >> 4, z >> 4).unwrap().chunk;
+            (0..16 * 16 * 384)
+                .map(|at| chunk.block((at % 16) as u8, at / 256 - 64, (at / 16 % 16) as u8))
+                .collect::<Vec<_>>()
+        };
+        assert!(generate(&parallel) == generate(&make()));
+        assert!(!parallel.preparing_spawn.load(Ordering::Relaxed));
     }
 
     /// A neighbour's decoration builds the terrain of a chunk before the chunk itself is asked
