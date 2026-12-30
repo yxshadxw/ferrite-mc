@@ -28713,16 +28713,16 @@ impl Region {
         tracing::info!(player = %p.name, ?kind, "player died");
     }
 
-    #[cfg(test)]
     /// The rules this tick read, or a fresh reading when a game rule changed since. Reading all
     /// of them takes a lock and a lookup by name for each, too slow to repeat for every attack.
     fn survival_rules(&self, ctx: &TickContext) -> SurvivalRules {
         match self.rules_snapshot {
             Some((cached, rules, ..)) if cached == ferrite_command::gamerule::revision() => rules,
-            _ => SurvivalRules::from(&*ctx.rules.lock().unwrap_or_else(|e| e.into_inner())),
+            _ => SurvivalRules::from(&ctx.rules.lock().unwrap_or_else(|e| e.into_inner())),
         }
     }
 
+    #[cfg(test)]
     pub fn tick(&mut self, ctx: &TickContext) {
         self.tick_with(ctx, |_| {});
     }
