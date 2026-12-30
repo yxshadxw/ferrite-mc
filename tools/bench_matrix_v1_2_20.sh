@@ -41,7 +41,7 @@ for row in "${SCENARIOS[@]}"; do
   [ "$still" = 1 ] && env_args+=(BOTS_STILL=1)
   [ "$force" != 0 ] && env_args+=(BOTS_FORCELOAD="$force")
   reps="$REPS"
-  [ "$suffix" = "fix800v10" ] && reps=3
+  [ "$suffix" = "fix800v10" ] && reps="${FIX800_REPS:-3}"
   for rep in $(seq 1 "$reps"); do
     log="$OUT/$suffix-r$rep.log"
     load="$(cut -d' ' -f1-3 /proc/loadavg)"
@@ -49,6 +49,7 @@ for row in "${SCENARIOS[@]}"; do
       echo "=== $suffix rep=$rep start $(date -u +%Y-%m-%dT%H:%M:%SZ) load=$load ==="
       echo "# env: ${env_args[*]} $BIN --cli $bots"
       env "${env_args[@]}" "$BIN" --cli "$bots" 2>&1
+      echo "# load after: $(cut -d' ' -f1-3 /proc/loadavg)"
     } >"$log"
     echo "done $suffix r$rep (load at start: $load)"
     sleep 2

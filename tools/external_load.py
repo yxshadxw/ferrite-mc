@@ -221,6 +221,7 @@ if __name__ == "__main__":
                 directory = args.output / f"{args.scenario}-{count}"
                 if args.baseline_server or reps > 1:
                     directory /= f"{name}-{rep}"
+                load = os.getloadavg()
                 try:
                     run(directory, count, args.scenario, args.seconds, args.settle,
                         binary.resolve(), args.bots.resolve(), args.config, args.bots_nice,
@@ -251,6 +252,13 @@ if __name__ == "__main__":
                         ))
                 except (TimeoutError, RuntimeError, OSError) as error:
                     failures.append((count, name, rep, str(error)))
+                finally:
+                    if directory.is_dir():
+                        with (directory / "load.csv").open("w", newline="") as stream:
+                            writer = csv.writer(stream)
+                            writer.writerow(["point", "load1", "load5", "load15"])
+                            writer.writerow(["before", *load])
+                            writer.writerow(["after", *os.getloadavg()])
         for name, trials in measurements.items():
             for metric, values in zip(("global avg_10s_ms", "global max p99_10s_ms", "peak KiB",
                                        "server cpu cores",

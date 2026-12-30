@@ -41,13 +41,18 @@ def main():
     rows = {}
     with open(path, "w", newline="") as file:
         table = csv.writer(file, lineterminator="\n")
-        table.writerow(["build", "dimension", "origin", "threads", "run", *names])
+        table.writerow(["build", "dimension", "origin", "threads", "run", *names,
+                        "load1_before", "load5_before", "load15_before",
+                        "load1_after", "load5_after", "load15_after"])
         for index in range(runs):
             for place in PLACES:
-                for build, binary in (("before", before), ("after", after)):
+                variants = (("before", before), ("after", after))
+                for build, binary in variants if index % 2 == 0 else variants[::-1]:
+                    load = os.getloadavg()
                     row = run(binary, *place)
                     rows.setdefault(place, {}).setdefault(build, []).append(row)
-                    table.writerow([build, *place, index, *(f"{value:.2f}" for value in row)])
+                    table.writerow([build, *place, index, *(f"{value:.2f}" for value in row),
+                                    *load, *os.getloadavg()])
             file.flush()
     for place, builds in rows.items():
         print(*place)
@@ -59,4 +64,5 @@ def main():
             print(f"  {name:14} {cells[0]:>20} {cells[1]:>20}")
 
 
-main()
+if __name__ == "__main__":
+    main()
