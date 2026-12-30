@@ -50,11 +50,11 @@ def matrix(directory):
         stats = re.search(r"^fixture: bots=(\d+), avg_mspt=([\d.]+),.*?p99_mspt=([\d.]+),", text, re.M)
         join = re.search(r"^fixture bot join time: .*?p99=([\d.]+) ms", text, re.M)
         complete = re.search(r"walked_to_deadline=(\d+)/\d+", text)
-        start = re.search(r"^=== .* load=([\d. ]+) ===$", text, re.M)
+        start = re.search(r"^=== .* start (\S+) load=([\d. ]+) ===$", text, re.M)
         end = re.search(r"^# load after: ([\d. ]+)$", text, re.M)
-        yield [str(path.relative_to(directory)), complete[1] if complete else "",
+        yield [str(path.relative_to(directory)), start[1] if start else "", complete[1] if complete else "",
                *(stats.groups() if stats else ("", "", "")), join[1] if join else "",
-               *(start[1].split() if start else ("", "", "")), *(end[1].split() if end else ("", "", ""))]
+               *(start[2].split() if start else ("", "", "")), *(end[1].split() if end else ("", "", ""))]
 
 
 def main():
@@ -71,7 +71,7 @@ def main():
         writer.writerows(external(args.raw / "external"))
     with (args.output / "matrix.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["run", "completed_bots", "bots", "average_ms", "p99_ms", "join_p99_ms", *loads])
+        writer.writerow(["run", "started_at", "completed_bots", "bots", "average_ms", "p99_ms", "join_p99_ms", *loads])
         writer.writerows(matrix(args.raw / "matrix"))
 
 
