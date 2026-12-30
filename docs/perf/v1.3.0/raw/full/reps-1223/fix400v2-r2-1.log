@@ -1,0 +1,105 @@
+=== fix400v2 rep=1 start 2026-12-30T09:29:22Z load=0.44 1.37 1.88 ===
+# env: BOTS_WALK_SECS=30 BOTS_SEND_QUEUE_BYTES=16777216 BOTS_SERVER_VIEW=2 BOTS_VIEW=2 BOTS_STAGGER_MS=5 BOTS_ONLY_FIXTURE=1 /home/ubuntu/ferrite-release-130/old/target/release/ferrite-bench --cli 400
+[ferrite-bench] preparing vanilla 26.3 data (first run downloads the server jar and runs Java extraction; this can take several minutes)...
+[ferrite-bench] vanilla data ready (0.0s)
+fixture join phase: region ticks=101, p50=0.729 ms, p90=1.400 ms, p99=2.891 ms, max=18.64 ms
+fixture join phase duration: 2.00 s, 199.9 joins/s
+fixture workload: bots=400, joined=400/400, walked_to_deadline=400/400, host_cpus=12, process_threads=71, walk_s=30, stagger_ms=5, server_view=2, client_view=2, still=false, send_queue_mb=16.0, elapsed_s=32.0
+fixture bot join time: n=400, p50=1.953 ms, p90=3.021 ms, p99=4.141 ms, max=8.508 ms
+fixture mspt distribution: n=600, p50=1.582, p90=3.105, p99=4.344, p99_9=4.933, max=5.151
+fixture throughput: 1147.6 MiB received by the bots in 32.0 s = 35.85 MiB/s total, 91.8 KiB/s per bot
+fixture keepalive rtt (smoothed per player, server-measured): n=401, p50=0.000 ms, p90=0.000 ms, p99=0.000 ms, max=1.000 ms
+fixture runtime timer lateness, idle: n=5842, p50=1.085 ms, p90=1.132 ms, p99=1.367 ms, max=2.316 ms
+fixture runtime timer lateness, join storm: n=3868, p50=1.142 ms, p90=1.732 ms, p99=2.001 ms, max=2.203 ms
+fixture runtime timer lateness, walk: n=58313, p50=1.131 ms, p90=1.187 ms, p99=1.873 ms, max=2.490 ms
+fixture /list round trip, idle: n=3, p50=2.166 ms, p90=2.166 ms, p99=2.166 ms, max=2.423 ms
+fixture /list round trip, join storm: n=1, p50=1.174 ms, p90=1.174 ms, p99=1.174 ms, max=1.174 ms
+fixture /list round trip, walk: n=0
+fixture: bots=400, avg_mspt=1.899, p50_mspt=1.582, p90_mspt=3.105, p99_mspt=4.344, p99_9_mspt=4.933, rss_mb=349.2, rss_peak_mb=349.2, rss_growth_mb=222.3, cpu_percent=65.1, cpu_seconds=20.9, cpu_per_bot=0.1, samples=600, tick_over_50ms=0, tick_over_100ms=0, tick_budget_pct=3.8, join_p90_ms=3.021, join_max_ms=8.508, cache_hit_rate=98.1%, encodes=202, lookups=83614, received_mb=1147.55, received_kib_per_bot=2937.7, received_mib_per_bot_s=0.090, threads=71
+  coordinator events: runs=55936, total=135 ms (0.4% of the run), mean=0.0024 ms, p99=0.023 ms, max=1.28 ms
+  coordinator signals: runs=60736, total=221 ms (0.7% of the run), mean=0.0036 ms, p99=0.022 ms, max=1.13 ms
+  coordinator clock: runs=701, total=52 ms (0.2% of the run), mean=0.0743 ms, p99=0.299 ms, max=4.86 ms
+  coordinator   head (before game.tick): runs=701, total=4 ms (0.0% of the run), mean=0.0060 ms, p99=0.011 ms, max=0.02 ms
+  coordinator   locator: runs=701, total=16 ms (0.1% of the run), mean=0.0231 ms, p99=0.150 ms, max=0.17 ms
+  coordinator   advancements: runs=701, total=4 ms (0.0% of the run), mean=0.0055 ms, p99=0.119 ms, max=0.21 ms
+  coordinator   recipes: runs=701, total=1 ms (0.0% of the run), mean=0.0016 ms, p99=0.031 ms, max=0.05 ms
+  coordinator   scan: runs=701, total=6 ms (0.0% of the run), mean=0.0080 ms, p99=0.128 ms, max=0.19 ms
+  coordinator   ride: runs=701, total=1 ms (0.0% of the run), mean=0.0009 ms, p99=0.002 ms, max=0.02 ms
+  coordinator   rest: runs=701, total=0 ms (0.0% of the run), mean=0.0005 ms, p99=0.001 ms, max=0.00 ms
+Timings for all regions (tick 50.00 ms, 1319.412 ms scoped)
+region-tick                               1192.594 ms 2385.2% of tick      701 calls     4.402 ms self
+  region-tick/track-entities                 364.608 ms 729.2% of tick      701 calls     3.195 ms self
+    region-tick/track-entities/track/core      312.120 ms 624.2% of tick      697 calls   312.120 ms self
+    region-tick/track-entities/track/viewers    27.079 ms  54.2% of tick      697 calls    27.079 ms self
+    region-tick/track-entities/track/meta       12.690 ms  25.4% of tick      697 calls    12.690 ms self
+    region-tick/track-entities/track/sweep       5.671 ms  11.3% of tick      701 calls     5.671 ms self
+    region-tick/track-entities/track/clear       3.074 ms   6.1% of tick      697 calls     3.074 ms self
+    region-tick/track-entities/track/remote      0.618 ms   1.2% of tick      697 calls     0.618 ms self
+    region-tick/track-entities/track/rides       0.162 ms   0.3% of tick      697 calls     0.162 ms self
+  region-tick/players                        299.669 ms 599.3% of tick      701 calls   185.146 ms self
+    region-tick/players/player-update           93.626 ms 187.3% of tick   248858 calls    93.626 ms self
+    region-tick/players/chunk-stream            20.897 ms  41.8% of tick     5664 calls    20.897 ms self
+  region-tick/entities                       299.542 ms 599.1% of tick      701 calls     5.361 ms self
+    region-tick/entities/entities/mobs         224.800 ms 449.6% of tick      697 calls     7.329 ms self
+      region-tick/entities/entities/mobs/mobs/ai   123.426 ms 246.9% of tick      697 calls   123.426 ms self
+      region-tick/entities/entities/mobs/mobs/natural    53.651 ms 107.3% of tick      697 calls     1.638 ms self
+        region-tick/entities/entities/mobs/mobs/natural/mobs/spawn_pass    48.565 ms  97.1% of tick      697 calls    48.565 ms self
+        region-tick/entities/entities/mobs/mobs/natural/mobs/chunks     2.518 ms   5.0% of tick      697 calls     2.518 ms self
+        region-tick/entities/entities/mobs/mobs/natural/mobs/census     0.657 ms   1.3% of tick      697 calls     0.657 ms self
+        region-tick/entities/entities/mobs/mobs/natural/mobs/insert     0.273 ms   0.5% of tick      697 calls     0.273 ms self
+      region-tick/entities/entities/mobs/mobs/targets    29.639 ms  59.3% of tick      697 calls    29.639 ms self
+      region-tick/entities/entities/mobs/mobs/prep     4.337 ms   8.7% of tick      697 calls     4.337 ms self
+      region-tick/entities/entities/mobs/mobs/trader     3.472 ms   6.9% of tick     1394 calls     3.472 ms self
+      region-tick/entities/entities/mobs/mobs/patrol     1.623 ms   3.2% of tick      697 calls     1.623 ms self
+      region-tick/entities/entities/mobs/mobs/scan     1.009 ms   2.0% of tick      697 calls     1.009 ms self
+      region-tick/entities/entities/mobs/mobs/gen_spawn     0.316 ms   0.6% of tick      697 calls     0.316 ms self
+    region-tick/entities/entities/spawners      28.660 ms  57.3% of tick      701 calls    28.660 ms self
+    region-tick/entities/entities/after         16.088 ms  32.2% of tick      701 calls     0.835 ms self
+      region-tick/entities/entities/after/after/falling    15.253 ms  30.5% of tick      252 calls    15.253 ms self
+    region-tick/entities/entities/maps          11.574 ms  23.1% of tick      701 calls    11.574 ms self
+    region-tick/entities/entities/attacks        5.150 ms  10.3% of tick      701 calls     5.150 ms self
+    region-tick/entities/entities/sculk          3.984 ms   8.0% of tick      701 calls     3.984 ms self
+    region-tick/entities/entities/uses           3.925 ms   7.9% of tick      701 calls     3.925 ms self
+  region-tick/containers                      81.748 ms 163.5% of tick      701 calls     0.795 ms self
+    region-tick/containers/containers/players    76.658 ms 153.3% of tick      701 calls    76.658 ms self
+    region-tick/containers/containers/world      3.947 ms   7.9% of tick      701 calls     3.947 ms self
+    region-tick/containers/containers/tickers     0.348 ms   0.7% of tick      701 calls     0.348 ms self
+  region-tick/buttons-and-block-updates       55.650 ms 111.3% of tick      701 calls     1.123 ms self
+    region-tick/buttons-and-block-updates/block/wake    50.865 ms 101.7% of tick      101 calls    17.287 ms self
+      region-tick/buttons-and-block-updates/block/wake/wake/seams    19.608 ms  39.2% of tick      101 calls    18.813 ms self
+        region-tick/buttons-and-block-updates/block/wake/wake/seams/wake/mask     0.795 ms   1.6% of tick      404 calls     0.795 ms self
+      region-tick/buttons-and-block-updates/block/wake/wake/fluid    13.523 ms  27.0% of tick      101 calls    13.523 ms self
+      region-tick/buttons-and-block-updates/block/wake/wake/mask     0.447 ms   0.9% of tick      101 calls     0.447 ms self
+    region-tick/buttons-and-block-updates/block/updates     3.488 ms   7.0% of tick      701 calls     0.891 ms self
+      region-tick/buttons-and-block-updates/block/updates/bu/drain     2.248 ms   4.5% of tick      701 calls     2.248 ms self
+      region-tick/buttons-and-block-updates/block/updates/bu/apply     0.312 ms   0.6% of tick      701 calls     0.312 ms self
+      region-tick/buttons-and-block-updates/block/updates/bu/queue     0.037 ms   0.1% of tick      701 calls     0.037 ms self
+    region-tick/buttons-and-block-updates/block/buttons     0.119 ms   0.2% of tick      701 calls     0.119 ms self
+    region-tick/buttons-and-block-updates/block/scheduled     0.055 ms   0.1% of tick      701 calls     0.055 ms self
+  region-tick/region/refresh                  31.031 ms  62.1% of tick      701 calls    31.031 ms self
+  region-tick/finish                          29.249 ms  58.5% of tick      701 calls     2.663 ms self
+    region-tick/finish/finish/command-sync      23.078 ms  46.2% of tick      701 calls    23.078 ms self
+    region-tick/finish/finish/boss-bars          3.508 ms   7.0% of tick      701 calls     3.508 ms self
+  region-tick/gravity-redstone                24.589 ms  49.2% of tick      701 calls     1.371 ms self
+    region-tick/gravity-redstone/gr/gravity     18.464 ms  36.9% of tick      701 calls    18.464 ms self
+    region-tick/gravity-redstone/gr/scan         2.566 ms   5.1% of tick      701 calls     2.566 ms self
+    region-tick/gravity-redstone/gr/redstone     1.858 ms   3.7% of tick      701 calls     1.858 ms self
+    region-tick/gravity-redstone/gr/command-blocks     0.195 ms   0.4% of tick      701 calls     0.195 ms self
+    region-tick/gravity-redstone/gr/dispensers     0.135 ms   0.3% of tick      701 calls     0.135 ms self
+  region-tick/hoppers                          0.678 ms   1.4% of tick      701 calls     0.678 ms self
+  region-tick/vaults                           0.663 ms   1.3% of tick      701 calls     0.663 ms self
+  region-tick/fire                             0.622 ms   1.2% of tick      701 calls     0.622 ms self
+  region-tick/explosions                       0.144 ms   0.3% of tick      701 calls     0.144 ms self
+global-tick                                 87.633 ms 175.3% of tick      701 calls     0.476 ms self
+  global-tick/entity-tracking                 87.157 ms 174.3% of tick      701 calls    87.157 ms self
+region-random                               33.221 ms  66.4% of tick      701 calls    33.221 ms self
+region-fluids                                5.963 ms  11.9% of tick      701 calls     1.514 ms self
+  region-fluids/advance                        4.071 ms   8.1% of tick      148 calls     4.071 ms self
+  region-fluids/updates                        0.378 ms   0.8% of tick      148 calls     0.378 ms self
+
+
+thread 'tokio-rt-worker' (1298072) panicked at crates/ferrite-bench/src/harness.rs:104:9:
+assertion `left != right` failed: server closed the connection; last packet ids [103, 55, 85, 85, 85, 78, 103, 54, 85, 85, 85, 32]
+  left: 0
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
