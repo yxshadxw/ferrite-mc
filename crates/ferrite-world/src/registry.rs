@@ -83,13 +83,34 @@ impl std::hash::Hasher for NameHasher {
     }
 }
 
+type PropertyPair = (Arc<str>, Arc<str>);
 type NameMap<V> = HashMap<String, V, std::hash::BuildHasherDefault<NameHasher>>;
-type LookupByName = NameMap<Vec<(Box<[(String, String)]>, u32)>>;
+// Keep one sorted property list for both lookup directions. Most states
+// are never requested as owned, mutable strings and a tree.
+#[derive(Debug)]
+struct StoredState {
+    name: Arc<str>,
+    pairs: Box<[PropertyPair]>,
+    expanded: OnceLock<BlockState>,
+}
+
+impl StoredState {
+    fn expand(&self) -> &BlockState {
+        self.expanded.get_or_init(|| BlockState {
+            name: self.name.to_string(),
+            properties: self
+                .pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        })
+    }
+}
 
 #[derive(Debug)]
 struct BlockTables {
-    states: Vec<Option<Arc<BlockState>>>,
-    lookup: OnceLock<LookupByName>,
+    states: Vec<Option<Box<StoredState>>>,
+    lookup: NameMap<Vec<u32>>,
     defaults: NameMap<u32>,
 }
 
@@ -111,17 +132,35 @@ impl BlockTables {
         let raw_blocks = std::fs::read(blocks_path)?;
         let blocks: HashMap<String, RawBlock> = serde_json::from_slice(&raw_blocks)?;
         drop(raw_blocks);
-        let mut states: Vec<Option<Arc<BlockState>>> = Vec::with_capacity(30_000);
+        let mut states: Vec<Option<Box<StoredState>>> = Vec::with_capacity(30_000);
         let mut defaults = NameMap::with_capacity_and_hasher(blocks.len(), Default::default());
+        let mut lookup = NameMap::with_capacity_and_hasher(blocks.len(), Default::default());
+        let mut strings = std::collections::HashSet::<Arc<str>>::new();
+        let mut intern = |value: String| {
+            if let Some(s) = strings.get(value.as_str()) {
+                return Arc::clone(s);
+            }
+            let s: Arc<str> = value.into();
+            strings.insert(Arc::clone(&s));
+            s
+        };
         for (name, block) in blocks {
+            let mut ids = Vec::with_capacity(block.states.len());
+            let shared: Arc<str> = name.as_str().into();
             for state in block.states {
                 let id = state.id;
-                let entry = Arc::new(BlockState {
-                    name: name.clone(),
-                    properties: state.properties,
+                ids.push(id);
+                let entry = Box::new(StoredState {
+                    name: Arc::clone(&shared),
+                    pairs: state
+                        .properties
+                        .into_iter()
+                        .map(|(k, v)| (intern(k), intern(v)))
+                        .collect(),
+                    expanded: OnceLock::new(),
                 });
                 if states.len() <= id as usize {
-                    states.resize(id as usize + 1, None);
+                    states.resize_with(id as usize + 1, || None);
                 }
                 if states[id as usize].replace(entry).is_some() {
                     return Err(RegistryError::Invalid("duplicate state"));
@@ -130,38 +169,23 @@ impl BlockTables {
                     defaults.insert(name.clone(), id);
                 }
             }
+            // Keep the original lowest-id-first resolution order.
+            ids.sort_unstable();
+            lookup.insert(name, ids);
         }
         states.shrink_to_fit();
         defaults.shrink_to_fit();
         Ok(Self {
             states,
-            lookup: OnceLock::new(),
+            lookup,
             defaults,
         })
     }
 
-    fn lookup_table(&self) -> &LookupByName {
-        self.lookup.get_or_init(|| {
-            let mut map: LookupByName =
-                NameMap::with_capacity_and_hasher(self.defaults.len(), Default::default());
-            for (id, entry) in self.states.iter().enumerate() {
-                if let Some(state) = entry {
-                    // `BTreeMap` iterates in sorted key order, so `pairs` is pre-sorted by key.
-                    let pairs: Box<[(String, String)]> = state
-                        .properties
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    map.entry(state.name.clone())
-                        .or_default()
-                        .push((pairs, id as u32));
-                }
-            }
-            for list in map.values_mut() {
-                list.shrink_to_fit();
-            }
-            map.shrink_to_fit();
-            map
+    fn candidates(&self, name: &str) -> impl Iterator<Item = (&[PropertyPair], u32)> {
+        self.lookup.get(name).into_iter().flatten().map(|&id| {
+            let state = self.states[id as usize].as_ref().expect("registered state");
+            (state.pairs.as_ref(), id)
         })
     }
 }
@@ -263,14 +287,13 @@ impl BlockStateRegistry for RuntimeRegistry {
         if properties.is_empty() {
             return tables.defaults.get(name).copied();
         }
-        let candidates = tables.lookup_table().get(name)?;
-        candidates.iter().find_map(|(pairs, id)| {
+        tables.candidates(name).find_map(|(pairs, id)| {
             (pairs.len() == properties.len()
                 && pairs
                     .iter()
                     .zip(properties.iter())
-                    .all(|((ek, ev), (k, v))| ek == k && ev == v))
-            .then_some(*id)
+                    .all(|((ek, ev), (k, v))| ek.as_ref() == k && ev.as_ref() == v))
+            .then_some(id)
         })
     }
     fn block_id_slices(&self, name: &str, properties: &[(&str, &str)]) -> Option<u32> {
@@ -278,8 +301,7 @@ impl BlockStateRegistry for RuntimeRegistry {
         if properties.is_empty() {
             return tables.defaults.get(name).copied();
         }
-        let candidates = tables.lookup_table().get(name)?;
-        candidates.iter().find_map(|(pairs, id)| {
+        tables.candidates(name).find_map(|(pairs, id)| {
             if pairs.len() != properties.len() {
                 return None;
             }
@@ -288,15 +310,22 @@ impl BlockStateRegistry for RuntimeRegistry {
             let matched = pairs
                 .iter()
                 .zip(properties.iter())
-                .all(|((ek, ev), &(k, v))| ek == k && ev == v)
-                || properties
-                    .iter()
-                    .all(|&(k, v)| pairs.iter().any(|(ek, ev)| ek == k && ev == v));
-            matched.then_some(*id)
+                .all(|((ek, ev), &(k, v))| ek.as_ref() == k && ev.as_ref() == v)
+                || properties.iter().all(|&(k, v)| {
+                    pairs
+                        .iter()
+                        .any(|(ek, ev)| ek.as_ref() == k && ev.as_ref() == v)
+                });
+            matched.then_some(id)
         })
     }
     fn block_state(&self, id: u32) -> Option<&BlockState> {
-        self.0.block_tables().states.get(id as usize)?.as_deref()
+        self.0
+            .block_tables()
+            .states
+            .get(id as usize)?
+            .as_deref()
+            .map(StoredState::expand)
     }
     fn biome_id(&self, name: &str) -> Option<u32> {
         self.0.biome_ids.get(name).copied()
