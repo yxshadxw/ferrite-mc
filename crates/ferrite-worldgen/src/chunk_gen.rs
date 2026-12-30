@@ -1000,6 +1000,30 @@ unsafe fn fill_many_5(dsts: [*mut f32; 5], corners: [[f32; 8]; 5], cell_w: usize
     }
 }
 
+/// Interpolate two adjacent rows at once, keeping the same Z, X and
+/// repeated Y additions as fill_many_5. Only the vanilla 4x4x8 shape.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_4x4x8(out: &mut [f32; 512], c: [f32; 8]) {
+    use core::arch::x86_64::*;
+    let ax = _mm256_setr_ps(0., 0.25, 0.5, 0.75, 0., 0.25, 0.5, 0.75);
+    let lerp = |a, p, q| _mm256_add_ps(p, _mm256_mul_ps(a, _mm256_sub_ps(q, p)));
+    for (offset, z) in [(0, 0.0), (8, 0.5)] {
+        let az = _mm256_setr_ps(z, z, z, z, z + 0.25, z + 0.25, z + 0.25, z + 0.25);
+        let edge = |i: usize| lerp(az, _mm256_set1_ps(c[i]), _mm256_set1_ps(c[i + 4]));
+        let mut v = lerp(ax, edge(0), edge(1));
+        let top = lerp(ax, edge(2), edge(3));
+        let step = _mm256_mul_ps(_mm256_sub_ps(top, v), _mm256_set1_ps(0.125));
+        for y in 0..8 {
+            // SAFETY: the final store ends at float 127 of the 512-float cell.
+            unsafe {
+                _mm256_storeu_ps(out.as_mut_ptr().add(y * 16 + offset), v);
+            }
+            v = _mm256_add_ps(v, step);
+        }
+    }
+}
+
 /// Whether a noodle cave can open a cell, given the four `interpolated` inputs of the noodle
 /// expression (gate, thickness, ridge a, ridge b) at the cell's eight corners. A tunnel follows
 /// the line where both ridges cross zero, so it can run through a cell whose corners are all solid.
@@ -2446,9 +2470,20 @@ impl NoiseChunkGenerator {
                             cell_nodes[2].as_mut_ptr(),
                             cell_nodes[3].as_mut_ptr(),
                         ];
-                        // SAFETY: each destination has 512 floats and cell_volume <= 512.
-                        unsafe {
-                            fill_many_5(dsts, corners_many, cell_w, cell_h);
+                        if (cell_w, cell_h) == (4, 8) {
+                            #[cfg(target_arch = "x86_64")]
+                            // SAFETY: fast_outer requires runtime AVX2 support.
+                            unsafe {
+                                fill_4x4x8(&mut cell_dens, corners_many[0]);
+                                for (dst, c) in cell_nodes.iter_mut().zip(&corners_many[1..]) {
+                                    fill_4x4x8(dst, *c);
+                                }
+                            }
+                        } else {
+                            // SAFETY: each destination has 512 floats and cell_volume <= 512.
+                            unsafe {
+                                fill_many_5(dsts, corners_many, cell_w, cell_h);
+                            }
                         }
                         #[cfg(target_arch = "x86_64")]
                         // SAFETY: AVX2 was detected above and `primary_fast` is set.
@@ -2504,6 +2539,54 @@ impl NoiseChunkGenerator {
                         && (0..8).any(|c| {
                             !sec_known[idx(cx + (c & 1), cy + (c >> 1 & 1), cz + (c >> 2))]
                         });
+                    // In the common case every density is final. Only non-solid
+                    // blocks need aquifer work, in the original Y/Z/X order.
+                    if fast_outer
+                        && (cell_w, cell_h) == (4, 8)
+                        && material_bedrock
+                        && !near_beard_cover
+                        && !sec_open
+                        && let Some(aq) = aquifer.as_mut()
+                    {
+                        for dy in 0..8 {
+                            let wy = cell_wy_base + dy as i32;
+                            let solid = if wy < 0 { pal.deepslate } else { pal.stone };
+                            for dz in 0..4 {
+                                let col = (cz * 4 + dz) * 16 + cx * 4;
+                                let start = (cy * 8 + dy) * 256 + col;
+                                let row = &mut blocks[start..start + 4];
+                                let d = (dy * 4 + dz) * 4;
+                                for dx in 0..4 {
+                                    let v = cell_dens[d + dx];
+                                    let state = if v > 0.0 {
+                                        solid
+                                    } else {
+                                        let fluid = if wy > aquifer_skip_y {
+                                            Some(aq.global_fluid_at(wy))
+                                        } else {
+                                            aq.compute_substance(
+                                                x_base + dx as i32,
+                                                wy,
+                                                z_base + dz as i32,
+                                                f64::from(v),
+                                            )
+                                        };
+                                        match fluid {
+                                            None => solid,
+                                            Some(Fluid::Water) => pal.water,
+                                            Some(Fluid::Lava) => pal.lava,
+                                            Some(Fluid::Air) => pal.air,
+                                        }
+                                    };
+                                    row[dx] = state;
+                                    if state != pal.air && state != pal.water {
+                                        max_solid_y[col + dx] = wy;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let mut sec_missing = sec_open;
                     for dy in 0..cell_h {
                         let wy = cell_wy_base + dy as i32;
@@ -2834,8 +2917,10 @@ impl NoiseChunkGenerator {
     ) -> (Chunk, usize, Vec<CarvedFluid>) {
         let _ = (sea_level, max_solid_y);
         let top_gen_y = min_y + gen_height - 1;
-        // The aquifer keeps the terrain cache borrowed until the carvers are done.
         let mut surface_cache = take_eval_cache(self.cache_count);
+        if let Some(aquifer) = aquifer {
+            aquifer.swap_cache(&mut surface_cache);
+        }
         let biomes_timer = crate::stage::enter(crate::stage::Stage::Biomes);
         // Populate 4x4x4 biome cells (fast 2D path when climate does not depend on Y) and
         // capture 4x4 surface biome ids for biome-aware surface material placement.
@@ -3495,6 +3580,36 @@ fn spiral(radius: i32) -> impl Iterator<Item = (i32, i32)> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn two_row_interpolation_matches_general_cells() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 12345u32;
+        for _ in 0..100 {
+            let inputs: [[f32; 8]; 5] = std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as i32) as f32 / 1234567.0
+                })
+            });
+            let mut expected = [[0.0; 512]; 5];
+            // SAFETY: five distinct 512-float buffers, cell volume 128.
+            unsafe {
+                super::fill_many_5(expected.each_mut().map(|a| a.as_mut_ptr()), inputs, 4, 8);
+            }
+            for (c, reference) in inputs.into_iter().zip(expected) {
+                let mut actual = [0.0; 512];
+                // SAFETY: AVX2 detected above.
+                unsafe {
+                    super::fill_4x4x8(&mut actual, c);
+                }
+                assert_eq!(reference.map(f32::to_bits), actual.map(f32::to_bits));
+            }
+        }
+    }
+
     #[test]
     fn biomes_are_searched_in_the_order_vanilla_searches() {
         assert_eq!(

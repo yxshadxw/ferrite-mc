@@ -479,12 +479,12 @@ fn program_at<'a>(base: i32, by_y: &'a [Program], general: &'a Program, y: i32) 
     }
 }
 
-fn specialize_rule(rule: &Rule, y: i32) -> Option<Rule> {
+fn specialize_rule(rule: &Rule, y: i32, biome: Option<u32>) -> Option<Rule> {
     match rule {
         Rule::Sequence(rules) => {
             let mut out = Vec::with_capacity(rules.len());
             for child in rules {
-                if let Some(specialized) = specialize_rule(child, y) {
+                if let Some(specialized) = specialize_rule(child, y, biome) {
                     out.push(specialized);
                 }
             }
@@ -494,13 +494,20 @@ fn specialize_rule(rule: &Rule, y: i32) -> Option<Rule> {
                 _ => Some(Rule::Sequence(out)),
             }
         }
+        Rule::Condition(Cond::Biome(set), then) if biome.is_some() => {
+            if set.contains(biome?) {
+                specialize_rule(then, y, biome)
+            } else {
+                None
+            }
+        }
         Rule::Condition(Cond::Gradient { true_at, .. }, then) if y <= *true_at => {
-            specialize_rule(then, y)
+            specialize_rule(then, y, biome)
         }
         Rule::Condition(Cond::Gradient { false_at, .. }, _) if y >= *false_at => None,
         Rule::Condition(cond, then) => Some(Rule::Condition(
             cond.clone(),
-            Box::new(specialize_rule(then, y)?),
+            Box::new(specialize_rule(then, y, biome)?),
         )),
         other => Some(other.clone()),
     }
@@ -834,6 +841,10 @@ pub struct MaterialSystem {
     /// optional biome branch followed by a default block).
     below_fast_by_y: Box<[BelowFast]>,
     rule_above_by_y: Box<[Program]>,
+    /// Above the last vertical gradient, all heights use the same program.
+    /// For uniform quart cells we can also fold the biome conditions.
+    stable_y: i32,
+    rule_by_biome: Box<[Program]>,
     /// True when every `above_preliminary_surface` branch is entirely gated by `on_floor`, so a
     /// block with `stone_above > 1` takes the same rules as `rule_below`.
     above_no_floor_below: bool,
@@ -1722,13 +1733,43 @@ impl MaterialSystem {
         let rule_y_len = r.gen_depth.max(0) as usize;
         let mut rule_below_by_y = Vec::with_capacity(rule_y_len);
         let mut below_fast_by_y = Vec::with_capacity(rule_y_len);
-        let mut rule_above_by_y = Vec::with_capacity(rule_y_len);
+        let stable_y = rule_above_program
+            .conds
+            .iter()
+            .filter_map(|cond| match cond {
+                Cond::Gradient {
+                    true_at, false_at, ..
+                } => Some((*false_at).max(true_at.saturating_add(1))),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(rule_y_base)
+            .max(rule_y_base);
+        let compile_above = |y, biome| {
+            let above =
+                specialize_rule(&rule_above, y, biome).unwrap_or(Rule::Sequence(Vec::new()));
+            Program::compile(&above)
+        };
+        let mut rule_above_by_y = Vec::new();
+        let rule_by_biome = if stable_y < rule_y_base + rule_y_len as i32
+            && rule_above_program
+                .conds
+                .iter()
+                .any(|cond| matches!(cond, Cond::Biome(_)))
+        {
+            (0..128)
+                .map(|id| compile_above(stable_y, Some(id)))
+                .collect()
+        } else {
+            Box::default()
+        };
         for y in rule_y_base..rule_y_base + rule_y_len as i32 {
-            let below = specialize_rule(&rule_below, y).unwrap_or(Rule::Sequence(Vec::new()));
+            let below = specialize_rule(&rule_below, y, None).unwrap_or(Rule::Sequence(Vec::new()));
             below_fast_by_y.push(classify_below_fast(&below));
             rule_below_by_y.push(Program::compile(&below));
-            let above = specialize_rule(&rule_above, y).unwrap_or(Rule::Sequence(Vec::new()));
-            rule_above_by_y.push(Program::compile(&above));
+            if y <= stable_y {
+                rule_above_by_y.push(compile_above(y, None));
+            }
         }
         let rule_below_context_free = !rule_needs_floor_context(&rule_below);
         let eroded_biome_set = (r.biome_id)("minecraft:eroded_badlands");
@@ -1740,6 +1781,8 @@ impl MaterialSystem {
             rule_below_by_y: rule_below_by_y.into_boxed_slice(),
             below_fast_by_y: below_fast_by_y.into_boxed_slice(),
             rule_above_by_y: rule_above_by_y.into_boxed_slice(),
+            stable_y,
+            rule_by_biome,
             above_no_floor_below,
             rule_y_base,
             rule_below_context_free,
@@ -1834,24 +1877,14 @@ impl MaterialSystem {
         let air = self.states.air;
         let is_fluid = |s: u16| s == self.states.water || s == self.states.lava;
         let index = |y: i32, col: usize| ((y - min_y) as usize) * 256 + col;
-        // `Heightmap.WORLD_SURFACE_WG`: one above the highest non-air block.
-        // Scan y-outer, col-inner so reads stay sequential in L1 cache and stop once all 256
-        // columns have found their surface block.
-        let mut heights = [min_y; 256];
-        let mut remaining = 256usize;
-        for y in (min_y..=max_y).rev() {
-            let base = ((y - min_y) as usize) * 256;
-            let row = &chunk.blocks[base..base + 256];
-            for (col, &b) in row.iter().enumerate() {
-                if heights[col] == min_y && b != air {
-                    heights[col] = y + 1;
-                    remaining -= 1;
-                }
-            }
-            if remaining == 0 {
-                break;
-            }
-        }
+        // Skip all-air layers above the surface in SIMD, preserving the single air ID.
+        let mut offsets = [0u16; 256];
+        ferrite_world::simd_heightmap::scan_surface_heights_u16(
+            &chunk.blocks[..height as usize * 256],
+            air,
+            &mut offsets,
+        );
+        let mut heights = offsets.map(|h| min_y + i32::from(h));
         let (base_x, base_z) = (chunk.chunk_x * 16, chunk.chunk_z * 16);
         env.prewarm_quart_columns((base_x - 2) >> 2, (base_z - 2) >> 2);
         let mut ctx = self.new_ctx(env, chunk.min_gen_y, chunk.gen_depth);
@@ -2132,12 +2165,7 @@ impl MaterialSystem {
                                         y,
                                     ))
                                 } else {
-                                    ctx.apply(program_at(
-                                        self.rule_y_base,
-                                        &self.rule_above_by_y,
-                                        &self.rule_above_program,
-                                        y,
-                                    ))
+                                    ctx.apply(self.above_program(y, cell_uniform_biome))
                                 };
                                 if let Some(state) = state
                                     && state != old
@@ -2152,7 +2180,11 @@ impl MaterialSystem {
                 if below_high >= min_y {
                     if self.rule_below_context_free {
                         below_highs[col] = below_high as i16;
-                        for group in &mut below_groups {
+                        // Groups descend from the build ceiling. Skip those entirely
+                        // above this column before probing any blocks or biome cells.
+                        let first =
+                            below_groups.partition_point(|g| below_y[g.rows.end - 1] > below_high);
+                        for group in &mut below_groups[first..] {
                             let rows = &below_y[group.rows.clone()];
                             let solid = |chunk: &ChunkColumns<'_>, y: i32| {
                                 let old = chunk.blocks[index(y, col)];
@@ -2309,6 +2341,22 @@ impl MaterialSystem {
             vein_masks,
         );
         heights
+    }
+
+    #[inline]
+    fn above_program(&self, y: i32, biome: Option<u32>) -> &Program {
+        if y >= self.stable_y
+            && let Some(id) = biome
+            && let Some(program) = self.rule_by_biome.get(id as usize)
+        {
+            return program;
+        }
+        program_at(
+            self.rule_y_base,
+            &self.rule_above_by_y,
+            &self.rule_above_program,
+            y.min(self.stable_y),
+        )
     }
 
     /// Splits `below_y` where the biome cell layer or the way to handle the heights changes.
@@ -3024,6 +3072,29 @@ mod tests {
             },
         );
         (0..16).map(|y| blocks[y * 256]).collect()
+    }
+
+    #[test]
+    fn biome_program_matches_general_surface_rules() {
+        let sys = system(serde_json::json!({
+            "type":"sequence", "sequence":[
+                {"type":"condition","if_true":{"type":"biome","biome_is":"test"},
+                 "then_run":{"type":"block","result_state":"minecraft:bedrock"}},
+                {"type":"block","result_state":"minecraft:stone"}
+            ]
+        }));
+        assert!(!sys.rule_by_biome.is_empty());
+        let mut env = FlatEnv;
+        let mut ctx = sys.new_ctx(&mut env, 0, 16);
+        for id in [0, 7, 127, 128, 900] {
+            ctx.biome = Some(id);
+            for y in 0..16 {
+                ctx.y = y;
+                let expected = ctx.apply(&sys.rule_above_program);
+                assert_eq!(ctx.apply(sys.above_program(y, Some(id))), expected);
+                assert_eq!(ctx.apply(sys.above_program(y, None)), expected);
+            }
+        }
     }
 
     #[test]

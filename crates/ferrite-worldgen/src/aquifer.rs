@@ -226,6 +226,12 @@ impl Drop for Aquifer<'_> {
 }
 
 impl<'a> Aquifer<'a> {
+    /// Pass the terrain's populated climate slots on to the surface phase.
+    /// Carving can still evaluate the aquifer using the fresh cache.
+    pub(crate) fn swap_cache(&mut self, fresh: &mut EvalCache) {
+        std::mem::swap(self.cache, fresh);
+    }
+
     /// Creates the aquifer for the block volume `min..=max` (all inclusive).
     pub fn new(
         config: &'a AquiferConfig,
