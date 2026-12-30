@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.23-d9480f?style=flat-square" alt="v1.2.23"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.3.0-d9480f?style=flat-square" alt="v1.3.0"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -13,7 +13,7 @@
 
 <p>
   <a href="#at-a-glance">At a glance</a> ·
-  <a href="#whats-new-in-1222">What changed</a> ·
+  <a href="#whats-new-in-130">What changed</a> ·
   <a href="#pros-and-cons">Pros & cons</a> ·
   <a href="#comparison">Comparison</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -33,59 +33,40 @@
 
 ## At a glance
 
-| 👥 800 bots, view 10 | 🧵 400 bots, worst tick p99 | 🚪 Join p50, 100 bots | 💾 Peak RSS, 400 bots |
+| 👥 800 bots, view 10 | 🧵 2,000 bots in one group | 🚪 Join p50, 100 bots | 💾 Peak RSS, 400 bots |
 |:---:|:---:|:---:|:---:|
-| **8.74 ms** per tick | **2.3 ms** | **2.8 ms** | **696 MiB** |
-| the budget is 50 ms | 1.2.21: 4.2 ms | Paper: 2,092 ms | Paper: 2,252 MiB |
+| **11.7 ms** per tick | **21 ms** per tick | **7.9 ms** | **496 MiB** |
+| the budget is 50 ms | p99 37 ms, 20 TPS | Paper: 2,326 ms | Paper: 2,543 MiB |
 
 **Good fit if** you want a lightweight, fast-starting 26.3 server and can live without NMS plugins.
 **Not yet a fit if** you depend on NMS plugins, need a Linux GUI, or require behaviour proven identical to vanilla in every corner.
 
-## What's new in 1.2.23
+## What's new in 1.3.0
 
 | Area | Change |
 |---|---|
-| 🚪 First join | The chunks around the spawn are ready when the first player arrives |
-| 🐧 Busy Linux machines | Chunk threads keep normal priority, so other programs no longer starve them |
-| 🌍 Worldgen | Chunk threads help each other instead of waiting, with the same blocks |
+| 🛡️ Safer in public | Limits on what one connection can ask for, bounded queues, 11 fuzzed parsers, and a clean stop with a crash report when a region fails. **Updating is recommended for every server on the internet.** |
+| 📦 Datapacks | Loot, recipes, advancements, tags, registries, dimensions and world generation are read from packs |
+| 🗺️ Older worlds | `ferrite-server convert upgrade` turns Java 1.13 to 26.2 worlds into 26.3 worlds and leaves the original untouched |
+| 🔌 Plugins | More events, recipes, inventories, item metas and blocks of the real worlds; tasks of Folia plugins run on the region that owns them |
+| ⚙️ Vanilla behaviour | Redstone, pistons, fluids, fire, sculk, shields, commands and statistics compared with the official server; 9,810 of 10,000 random redstone structures agree in every tick |
+| ⚔️ Crowded fights | What a fight shows is packed once and shared: 800 bots in combat went from 6 to 20 ticks per second on 4 cores |
+| 💾 Memory | 37% lower peak with 800 bots at view 10 (954 → 603 MiB, bots included); 48% lower with 2,000 bots in one group (2,046 → 1,071 MiB) |
+| 💽 Saving | Only changed chunks are written; every acknowledged save survived 194 forced kills |
+| 🌍 Worldgen | About 9% more Overworld chunks per second on one and on twelve threads, with the same blocks |
+| 🚀 Start | A player who joins the moment a new server opens its port has the 25 nearest chunks after 0.64 s instead of 0.70 s |
 
-Details: [release notes](docs/release-notes-v1.2.23.md).
+Details: [release notes](docs/release-notes-v1.3.0.md).
 
-### 1.2.22 → 1.2.23
+### 1.2.23 → 1.3.0
 
-| | 1.2.22 | 1.2.23 |
-|---|---:|---:|
-| 🚪 First chunk for the first player on a new world, 1 s after start | 360 ms | **55 ms** |
-| 🚪 Joining player gets all 169 chunks, every core busy with other programs (Linux) | 5.0 s | **2.1 s** |
-| 🚪 The same with three times as many busy programs | 12.8 s | **4.2 s** |
-| 🌍 Fresh Overworld terrain, 12 threads (256 chunks) | 252 chunks/s | **292 chunks/s** |
-| 🔥 Nether, 12 threads | 402 chunks/s | **486 chunks/s** |
-| 🌌 End, 12 threads | 3,047 chunks/s | **3,679 chunks/s** |
-| 👥 400 bots, join p50 / p90 / p99 | 3.1 / 14 / 40 ms | 3.0 / 17 / 40 ms (p90 slightly worse) |
-
-The chunks around the spawn are now prepared when the server starts; a player who joins the moment the port opens still waits about 0.5 s for the first one. In a loaded world on an idle machine joins take the same time as before. The rest of this page was measured with 1.2.22. [Data and method](docs/perf/v1.2.23/README.md).
-
-## What was new in 1.2.22
-
-| Area | Change |
-|---|---|
-| ⏱️ Tick stalls | Player files are saved on their own thread, so many players leaving at once no longer blocks a tick |
-| 🚪 Joining | Chunks that already exist, and chunks next to players, are generated first |
-| 🌍 Worldgen | About 19% more Overworld chunks per second, with the same blocks |
-| 💾 Memory | Temporary generation data is dropped once a chunk's surroundings are finished |
-| 🖥️ App | Dashboard labels are on the right cards again |
-
-Details: [release notes](docs/release-notes-v1.2.22.md).
-
-### 1.2.21 → 1.2.22
-
-Both versions ran on the same host with the same bot client. Differences within 8% are marked as noise.
+Both versions ran in turns on the same machine with the same bot client. Differences within 8% are marked as noise.
 
 <p align="center">
-  <img src="docs/perf/v1.2.22/improvement.svg" alt="1.2.22 against 1.2.21: tick stalls, join latency, memory, CPU and world generation" width="100%">
+  <img src="docs/perf/v1.3.0/improvement.svg" alt="1.3.0 against 1.2.23: tick time, join latency, memory, CPU and world generation" width="100%">
 </p>
 
-**Join p99 at 400 bots** rose from 161 to 207 ms in this run (median of 3 runs each), while join p50 fell from 12.6 to 5.6 ms. Most of that rise came from the bots: 1.2.22 sends chunks sooner, and unpacking them kept the bots' cores busy while others joined. With bots that unpack only what they read, join p99 is 40 ms on 1.2.21 and 48 ms on 1.2.22 (median of 4 short runs each, ranges overlap).
+**What got slower:** the average tick is 20–45% longer in all 13 bot scenarios (800 bots at view 10: 9.1 → 11.7 ms, of a budget of 50 ms). One part is work that 1.2.23 did outside its measured tick, the rest is spread over many small costs, mostly of vanilla behaviour that 1.2.23 lacked. A separate server process uses more CPU (0.44 → 0.58 cores with 400 bots, 1.27 → 1.61 with 2,000 in one group), and join p99 with 400 bots rose from 34 to 60 ms. All figures: [report](docs/perf/v1.3.0/README.md).
 
 ## Pros and cons
 
@@ -94,9 +75,9 @@ Both versions ran on the same host with the same bot client. Differences within 
 | Strength | Evidence | Why |
 |---|---|---|
 | Starts almost instantly | Accepts connections within a second; the Java servers need 10–11 s | Native binary, no JVM or JIT warm-up |
-| Fast joins | 100 bots p50 2.8 ms against 1,931 ms or more | Cheap accept path, shared chunk packets |
-| Small footprint | 510 MiB against 1,595+ MiB at 100 bots | No JVM heap, lazy registry tables |
-| Parallel ticking | No tick over 50 ms at 800 bots | Folia-style regions, no global tick lock |
+| Fast joins | 100 bots p50 7.9 ms against 2,174 ms or more | Cheap accept path, shared chunk packets |
+| Small footprint | 399 MiB against 1,579+ MiB at 100 bots | No JVM heap, lazy registry tables |
+| Parallel ticking | 0 ticks over 50 ms at 800 bots | Folia-style regions, no global tick lock |
 | Two plugin paths | Paper/Spigot/Folia `.jar` on an embedded JVM, or auto-converted native Rust | 100% of non-NMS methods on 10 core Bukkit/Paper API classes |
 | Operations built in | Windows app, `/profile` flamegraphs, Prometheus, RCON, Velocity/Bungee | One binary |
 
@@ -104,8 +85,9 @@ Both versions ran on the same host with the same bot client. Differences within 
 
 | Weakness | Detail |
 |---|---|
-| Join p99 at 400 bots | 207 ms, up from 161 ms in 1.2.21; mostly the bots' own CPU use, see above |
-| Fresh terrain is the slow path | 54 Overworld chunks/s on one thread, 252 on twelve (4.7×) |
+| 2,000 players far apart or fighting | 18.3 and 19.1 ticks per second instead of 20 on 12 cores, [see below](#large-loads) |
+| Longer ticks than 1.2.23 | 20–45% on average, [see above](#1223--130) |
+| Fresh terrain is the slow path | 58 Overworld chunks/s on one thread, 321 on twelve (5.5×) |
 | NMS plugins do not run | Plugin coverage is partial, not the whole ecosystem |
 | GUI is Windows only | Linux runs `--headless` |
 | Client checks still manual | Live 26.3 client visual checks are pending ([checklist](docs/manual-checklist.md)) |
@@ -120,15 +102,15 @@ Join is p50 / p99 in ms, RSS in MiB, CPU is the server process average.
 
 | Server | Join, 100 | RSS, 100 | CPU, 100 | Join, 400 | RSS, 400 | CPU, 400 |
 |---|---:|---:|---:|---:|---:|---:|
-| **Ferrite 1.2.22** | **2.8 / 13** | 510 | 34% | **5.6 / 207** | 696 | 50% |
-| Ferrite 1.2.21 | 2.7 / 17 | 516 | 37% | 12.6 / 161 | 688 | 54% |
-| Paper 26.3 | 2,092 / 2,264 | 1,659 | 264% | 11,209 / 22,309 | 2,252 | 448% |
-| Folia 26.3 | 5,412 / 9,704 | 1,595 | 229% | DNF | DNF | DNF |
-| Purpur 26.3 | 2,120 / 2,311 | 1,619 | 266% | 11,486 / 20,308 | 2,448 | 456% |
-| Leaf 26.3 | 1,931 / 2,417 | 1,616 | 265% | 11,085 / 19,654 | 2,936 | 423% |
+| **Ferrite 1.3.0** | **7.9 / 35** | 399 | 36% | **3.7 / 60** | 496 | 58% |
+| Ferrite 1.2.23 | 9.2 / 36 | 465 | 29% | 3.2 / 34 | 659 | 44% |
+| Paper 26.3 | 2,326 / 2,847 | 1,642 | 270% | 11,534 / 21,509 | 2,543 | 447% |
+| Folia 26.3 | 5,581 / 9,694 | 1,579 | 230% | DNF | DNF | DNF |
+| Purpur 26.3 | 2,293 / 2,548 | 1,648 | 272% | 10,277 / 19,077 | 2,917 | 457% |
+| Leaf 26.3 | 2,174 / 2,321 | 1,643 | 262% | 8,332 / 18,444 | 2,886 | 429% |
 
 <p align="center">
-  <img src="docs/perf/v1.2.22/compare.svg" alt="Ferrite against Paper, Folia, Purpur and Leaf at 100 and 400 bots" width="100%">
+  <img src="docs/perf/v1.3.0/compare.svg" alt="Ferrite against Paper, Folia, Purpur and Leaf at 100 and 400 bots" width="100%">
 </p>
 
 > [!WARNING]
@@ -148,41 +130,58 @@ Join is p50 / p99 in ms, RSS in MiB, CPU is the server process average.
 
 ## Benchmarks
 
-**Setup:** shared 12-vCPU Xeon 8358, 62 GiB RAM, release LTO build, 2026-12-26.
-Full report: [v1.2.22](docs/perf/v1.2.22/README.md) · raw data: [metrics.json](docs/perf/v1.2.22/metrics.json) · logs: `docs/perf/v1.2.22/raw/`.
+**Setup:** shared 12-vCPU Xeon 8358, 62 GiB RAM, release LTO build, 2026-12-30.
+Full report: [v1.3.0](docs/perf/v1.3.0/README.md) · raw data: [metrics.json](docs/perf/v1.3.0/metrics.json) · logs: `docs/perf/v1.3.0/raw/`.
+
+### Large loads
+
+Separate server process, server and bots on the same 12 cores, median of 5 runs. The slowest region is shown; a server that keeps up runs at 20 ticks per second.
+
+| Load | Average ms | p99 ms | Ticks/s | Peak RSS MiB | CPU cores |
+|---|---:|---:|---:|---:|---:|
+| 800 bots, walking in one group | 10.7 | 15.5 | 20.0 | 684 | 0.7 |
+| 2,000 bots, walking in one group | 20.7 | 37.1 | 20.0 | 1,071 | 1.6 |
+| 800 bots, spreading out into new land | 16.2 | 42.8 | 20.0 | 876 | 0.8 |
+| 2,000 bots, spreading out into new land | 54.2 | 161.6 | **18.3** | 1,333 | 4.0 |
+| 800 bots, fighting | 15.9 | 34.6 | 20.0 | 772 | 1.2 |
+| 2,000 bots, fighting | 46.4 | 382.9 | **19.1** | 1,238 | 4.5 |
+
+These are **region ticks**, where players and mobs run. Reports up to 1.2.23 quoted `ferrite_mspt_10s` for this kind of load, which covers only the global tick; do not compare the two.
 
 ### All 13 bot scenarios
 
 Medians of 2 runs (6 for 800 / view 10). The server and bot clients share one process here, so RSS and CPU include the bots.
 
-| Scenario | Average ms | p99 ms | Peak RSS MiB | CPU |
-|---|---:|---:|---:|---:|
-| 800 bots, view 10 | 8.74 | 17.55 | 989 | 331% |
-| 800 bots, view 6 | 5.50 | 12.49 | 926 | 249% |
-| 400 bots, view 10 | 5.35 | 10.54 | 552 | 134% |
-| 200 bots, view 16 | 4.46 | 7.68 | 460 | 80% |
-| 1,000 bots, view 2 | 4.45 | 9.62 | 794 | 265% |
-| 400 bots, view 6 | 3.35 | 8.31 | 512 | 93% |
-| 400 bots, forceload | 3.30 | 8.19 | 515 | 93% |
-| 800 bots, standing still | 3.25 | 5.33 | 686 | 94% |
-| 400 bots, join storm | 1.83 | 4.73 | 380 | 65% |
-| 400 bots, view 2 | 1.71 | 4.03 | 370 | 60% |
-| 400 bots, superflat | 0.80 | 1.89 | 266 | 46% |
-| 100 bots, view 2 | 0.76 | 1.92 | 180 | 14% |
-| 100 bots, superflat | 0.28 | 0.58 | 139 | 10% |
+| Scenario | 1.3.0 avg ms | p99 ms | RSS MiB | CPU | 1.2.23 avg ms | p99 ms | RSS MiB | CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 800 bots, view 10 | 11.72 | 19.81 | 603 | 262% | 9.11 | 16.99 | 954 | 305% |
+| 400 bots, view 10 | 7.62 | 12.06 | 419 | 119% | 5.47 | 9.77 | 549 | 120% |
+| 800 bots, view 6 | 7.50 | 13.82 | 538 | 207% | 5.73 | 12.05 | 876 | 238% |
+| 200 bots, view 16 | 6.48 | 10.50 | 407 | 70% | 4.69 | 8.03 | 459 | 67% |
+| 1,000 bots, view 2 | 6.32 | 13.48 | 529 | 202% | 5.03 | 9.79 | 797 | 272% |
+| 800 bots, standing still | 4.99 | 8.09 | 487 | 113% | 3.45 | 5.82 | 706 | 88% |
+| 400 bots, view 6 | 4.82 | 9.04 | 378 | 91% | 3.40 | 8.61 | 496 | 86% |
+| 400 bots, forceload | 4.72 | 8.82 | 394 | 90% | 3.40 | 7.72 | 524 | 86% |
+| 400 bots, view 2 | 2.35 | 4.90 | 305 | 59% | 1.87 | 4.02 | 344 | 63% |
+| 400 bots, join storm | 2.27 | 4.63 | 305 | 58% | 1.89 | 4.47 | 353 | 66% |
+| 400 bots, superflat | 1.14 | 2.70 | 254 | 44% | 0.82 | 2.23 | 275 | 47% |
+| 100 bots, view 2 | 1.02 | 2.30 | 171 | 16% | 0.77 | 1.88 | 180 | 14% |
+| 100 bots, superflat | 0.39 | 0.79 | 145 | 10% | 0.30 | 0.63 | 140 | 10% |
+
+1.2.23 ran random ticks and fluids outside the measured tick; 1.3.0 runs them inside, so part of the difference in tick time is a wider measurement.
 
 <details>
 <summary><b>Charts: tick time, join latency, memory</b></summary>
 <br>
 
 <p align="center">
-  <img src="docs/perf/v1.2.22/ticks.svg" alt="Average and p99 tick time for 13 scenarios" width="100%">
+  <img src="docs/perf/v1.3.0/ticks.svg" alt="Average and p99 tick time for 13 scenarios" width="100%">
 </p>
 <p align="center">
-  <img src="docs/perf/v1.2.22/join.svg" alt="Join latency p50 and p99 for 13 scenarios" width="100%">
+  <img src="docs/perf/v1.3.0/join.svg" alt="Join latency p50 and p99 for 13 scenarios" width="100%">
 </p>
 <p align="center">
-  <img src="docs/perf/v1.2.22/resources.svg" alt="Peak memory for 13 scenarios, 1.2.21 and 1.2.22" width="100%">
+  <img src="docs/perf/v1.3.0/resources.svg" alt="Peak memory for 13 scenarios, 1.2.23 and 1.3.0" width="100%">
 </p>
 
 </details>
@@ -193,38 +192,28 @@ Fresh terrain, full generation (terrain, structures, decoration), in chunks per 
 
 | Chunks/s | 1 thread | 4 threads | 12 threads |
 |---|---:|---:|---:|
-| Overworld | 36 | 99 | 171 |
-| Nether | 84 | 264 | 402 |
-| End | 699 | 1,985 | 3,047 |
+| Overworld | 38 | 122 | 208 |
+| Nether | 82 | 274 | 497 |
+| End | 709 | 2,268 | 3,484 |
 
-The dimension table uses 128 chunks; the 256-chunk Overworld scaling run below reaches 54 → 252, because more of its chunks share neighbours.
+The dimension table uses 128 chunks; the 256-chunk Overworld scaling run below reaches 58 → 321, because more of its chunks share neighbours.
 
 <p align="center">
-  <img src="docs/perf/v1.2.22/worldgen.svg" alt="World generation speed by thread count and dimension, 1.2.21 and 1.2.22" width="100%">
+  <img src="docs/perf/v1.3.0/worldgen.svg" alt="World generation speed by thread count and dimension, 1.2.23 and 1.3.0" width="100%">
 </p>
-
-> [!IMPORTANT]
-> Earlier reports quoted much higher figures (1,072 Overworld chunks/s for 1.2.20). `worldgen_bench` repeated the same coordinates on one generator, so later repetitions mostly read its cache.
-> Every repetition now starts with an empty generator. Do not compare these numbers with older reports.
-
-`worldgen_hash` output for the Overworld, Nether and End (8×8 chunks, 12 threads) is identical between 1.2.21 and 1.2.22.
 
 ### Reproduce
 
 ```sh
 source tools/env.sh
-export FERRITE_VANILLA_ROOT=$PWD/vanilla/26.3/generated
 cargo build --release -p ferrite-server --bin ferrite-server -p ferrite-bench --bin ferrite-bench
 cargo build --release -p ferrite-server --example worldgen_bench
-BASE_BIN=/path/to/1.2.21/ferrite-bench tools/bench_matrix_v1_2_22.sh
-BASE_SERVER=/path/to/1.2.21/ferrite-server COMPARE_WORK=/tmp/compare JAVA_SERVERS=$HOME \
-  tools/bench_compare_v1_2_22.sh docs/perf/v1.2.22/raw/compare "ferrite1221 ferrite" "100 400" -r1
-target/release/examples/worldgen_bench docs/perf/v1.2.22/worldgen-1222-1.csv
-python3 tools/bench_report_v1_2_22.py && python3 tools/readme_art.py
+OLD=/path/to/1.2.23/target/release WORK=/tmp/bench JAVA_SERVERS=$HOME tools/bench_v1_3_0.sh
+python3 tools/bench_report_v1_3_0.py && python3 tools/readme_art.py
 NODE_PATH=/path/to/node_modules node tools/ui_screenshots.js   # app screenshots (needs Playwright)
 ```
 
-Earlier reports: [v1.2.20](docs/perf/v1.2.20/README.md) · [v1.2.19](docs/perf/v1.2.19/README.md) · [v1.2.18](docs/perf/v1.2.18/README.md) · [v1.2.17](docs/perf/v1.2.17/README.md) · [v1.2.16](docs/perf/v1.2.16/README.md) · [v1.2.15](docs/perf/v1.2.15/README.md) · [v1.2.14](docs/perf/v1.2.14/README.md) · [v1.2.13](docs/perf/v1.2.13/README.md) · [v1.2.12](docs/perf/v1.2.12/README.md) · [v1.2.9](docs/perf/v1.2.9/README.md) · [v1.2.5](docs/perf/v1.2.5/README.md).
+Earlier reports: [v1.2.23](docs/perf/v1.2.23/README.md) · [v1.2.22](docs/perf/v1.2.22/README.md) · [v1.2.20](docs/perf/v1.2.20/README.md) · [v1.2.19](docs/perf/v1.2.19/README.md) · [v1.2.18](docs/perf/v1.2.18/README.md) · [v1.2.17](docs/perf/v1.2.17/README.md) · [v1.2.16](docs/perf/v1.2.16/README.md) · [v1.2.15](docs/perf/v1.2.15/README.md) · [v1.2.14](docs/perf/v1.2.14/README.md) · [v1.2.13](docs/perf/v1.2.13/README.md) · [v1.2.12](docs/perf/v1.2.12/README.md) · [v1.2.9](docs/perf/v1.2.9/README.md) · [v1.2.5](docs/perf/v1.2.5/README.md).
 
 ---
 
