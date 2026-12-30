@@ -1364,40 +1364,55 @@ async fn run_server(
     } else {
         None
     };
-    let terrain: Option<std::sync::Arc<dyn game::ChunkGenerator>> = match effective_generator {
-        WorldGenerator::Rust => {
-            let registry = std::sync::Arc::clone(
-                shared_registry
-                    .as_ref()
-                    .expect("shared registry loaded for rust worldgen"),
-            );
-            let seed = game::parse_seed(&config.worldgen.seed) as u64;
-            tracing::info!(
-                seed,
-                simd = ferrite_worldgen::noise::simd_capability_summary(),
-                "using pure-Rust parallel world generator"
-            );
-            Some(game::level_preset::overworld(
-                seed,
-                registry,
-                &vanilla_data,
-                level_type,
-                generator_settings,
-            )?)
-        }
-        WorldGenerator::Superflat => None,
-    };
-    // The nether and the end of a superflat world are generated like any other.
-    let other_terrain: Option<std::sync::Arc<dyn game::ChunkGenerator>> = shared_registry
-        .as_ref()
-        .filter(|_| terrain.is_none() || flat_preset)
-        .map(|registry| {
-            std::sync::Arc::new(game::RustGenerator::with_vanilla_data(
-                game::parse_seed(&config.worldgen.seed) as u64,
-                std::sync::Arc::clone(registry),
-                &vanilla_data,
-            )) as _
+    // The pack overlay and registry are final. Keep serve's prewarm barrier,
+    // but overlap its file walks with generator and world initialization.
+    let _prewarm = tokio::task::spawn_blocking(ferrite_net::registry::prewarm);
+    let (terrain, other_terrain, loaded) = std::thread::scope(|scope| {
+        // Only regular files can be read speculatively. Missing worlds still
+        // follow the normal creation path, after generator validation.
+        let reader = fworld_path.as_ref().filter(|p| p.is_file()).map(|path| {
+            scope.spawn(move || {
+                ferrite_world::FworldColdStore::read_file(path, effective_compression.to_fworld())
+            })
         });
+        let terrain: Option<std::sync::Arc<dyn game::ChunkGenerator>> = match effective_generator {
+            WorldGenerator::Rust => {
+                let registry = std::sync::Arc::clone(
+                    shared_registry
+                        .as_ref()
+                        .expect("shared registry loaded for rust worldgen"),
+                );
+                let seed = game::parse_seed(&config.worldgen.seed) as u64;
+                tracing::info!(
+                    seed,
+                    simd = ferrite_worldgen::noise::simd_capability_summary(),
+                    "using pure-Rust parallel world generator"
+                );
+                Some(game::level_preset::overworld(
+                    seed,
+                    registry,
+                    &vanilla_data,
+                    level_type,
+                    generator_settings,
+                )?)
+            }
+            WorldGenerator::Superflat => None,
+        };
+        // The nether and the end of a superflat world are generated like any other.
+        let other_terrain: Option<std::sync::Arc<dyn game::ChunkGenerator>> = shared_registry
+            .as_ref()
+            .filter(|_| terrain.is_none() || flat_preset)
+            .map(|registry| {
+                std::sync::Arc::new(game::RustGenerator::with_vanilla_data(
+                    game::parse_seed(&config.worldgen.seed) as u64,
+                    std::sync::Arc::clone(registry),
+                    &vanilla_data,
+                )) as _
+            });
+        let loaded =
+            reader.map(|task| task.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        anyhow::Ok((terrain, other_terrain, loaded))
+    })?;
     if startup_cancelled(&cancelled) {
         tracing::info!("server startup cancelled");
         return Ok(());
@@ -1416,13 +1431,24 @@ async fn run_server(
                 .as_deref()
                 .expect("shared registry loaded for fworld")
                 .clone();
-            game::new_fworld_source(
-                blob_path,
-                registry,
-                terrain,
-                effective_compression.to_fworld(),
-                spawn,
-            )?
+            if let Some(world) = loaded {
+                game::AnvilChunkSource::from_fworld(
+                    blob_path,
+                    Arc::new(registry),
+                    terrain,
+                    game::Dimension::Overworld,
+                    world?,
+                    false,
+                )
+            } else {
+                game::new_fworld_source(
+                    blob_path,
+                    registry,
+                    terrain,
+                    effective_compression.to_fworld(),
+                    spawn,
+                )?
+            }
         }
         StorageMode::Anvil => {
             if let Some(path) = &startup_dirs.world {

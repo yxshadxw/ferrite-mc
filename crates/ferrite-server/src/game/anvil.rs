@@ -508,8 +508,23 @@ impl AnvilChunkSource {
         } else {
             FworldColdStore::new(spawn, compression)
         };
+        Ok(Self::from_fworld(
+            blob_path, registry, terrain, dimension, world, !existed,
+        ))
+    }
+
+    /// Attach a fully read store, including journal recovery, to its generator.
+    pub fn from_fworld(
+        blob_path: PathBuf,
+        registry: Arc<RuntimeRegistry>,
+        terrain: Option<Arc<dyn ChunkGenerator>>,
+        dimension: Dimension,
+        world: FworldColdStore,
+        dirty: bool,
+    ) -> Arc<Self> {
+        let compression = world.compression;
         let has_chunks = !world.chunks.is_empty();
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             path: None,
             registry,
             shards: std::array::from_fn(|_| {
@@ -531,7 +546,7 @@ impl AnvilChunkSource {
                 blob_path,
                 compression,
                 world: RwLock::new(world),
-                dirty: AtomicBool::new(!existed),
+                dirty: AtomicBool::new(dirty),
                 has_chunks: AtomicBool::new(has_chunks),
             })),
             lighting_pool: AtomicBool::new(false),
@@ -547,7 +562,7 @@ impl AnvilChunkSource {
             plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
-        }))
+        })
     }
     pub fn new_memory() -> Arc<Self> {
         Self::new_memory_with_terrain(None)

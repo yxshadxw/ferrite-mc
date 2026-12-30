@@ -73,6 +73,75 @@ impl Source for RecipeFiles {
 static CURRENT: LazyLock<ArcSwap<Generation>> =
     LazyLock::new(|| ArcSwap::from_pointee(Generation::vanilla()));
 
+/// The first player starts both readers at once. Smelting loot and crafting
+/// use the same files. Release the shared JSON as soon as both readers finish.
+struct JoinFiles {
+    folder: Folder,
+    recipes: OnceLock<Resources>,
+    items: OnceLock<Resources>,
+}
+
+impl JoinFiles {
+    fn new(folder: Folder) -> Self {
+        Self {
+            folder,
+            recipes: OnceLock::new(),
+            items: OnceLock::new(),
+        }
+    }
+}
+
+impl Source for JoinFiles {
+    fn entries(&self, kind: &str) -> Vec<Entry> {
+        let slot = match kind {
+            "recipe" => &self.recipes,
+            "tags/item" => &self.items,
+            _ => return self.folder.entries(kind),
+        };
+        let files = slot.get_or_init(|| Resources::load::<Pack>(&self.folder.0, &[], &[kind]));
+        for failure in files.failures() {
+            tracing::warn!(%failure, "cannot read a data file");
+        }
+        files.entries(kind)
+    }
+}
+
+pub(super) fn preload() {
+    let files = Arc::new(JoinFiles::new(vanilla_data()));
+    let loot_files = Arc::clone(&files);
+    std::thread::spawn(move || {
+        current().loot.get_or_init(|| read_loot(&*loot_files).0);
+    });
+    let _ = std::thread::Builder::new()
+        .name("ferrite-crafting-recipes".into())
+        .spawn(move || {
+            current()
+                .recipes
+                .get_or_init(|| super::crafting::load(&*files).0);
+        });
+}
+
+#[test]
+fn join_files_share_only_the_current_readers_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Folder(dir.path().to_owned());
+    let shared = JoinFiles::new(folder.clone());
+    for (kind, contents) in [("recipe", "{}"), ("tags/item", r#"{"values":[]}"#)] {
+        let path = dir.path().join("test").join(kind);
+        std::fs::create_dir_all(&path).unwrap();
+        for name in ["z", "a"] {
+            std::fs::write(path.join(format!("{name}.json")), contents).unwrap();
+        }
+        std::fs::write(path.join("bad.json"), "{").unwrap();
+        let first = shared.entries(kind);
+        assert_eq!(first, folder.entries(kind));
+        assert_eq!(first.len(), 2);
+        assert!(Arc::ptr_eq(&first[0].1, &shared.entries(kind)[0].1));
+        std::fs::remove_file(path.join("a.json")).unwrap();
+        assert_eq!(JoinFiles::new(folder.clone()).entries(kind).len(), 1);
+    }
+}
+
 /// The generation in use.
 pub fn current() -> Arc<Generation> {
     CURRENT.load_full()
