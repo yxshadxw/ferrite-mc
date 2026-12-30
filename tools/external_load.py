@@ -60,7 +60,7 @@ def stop(process):
 
 
 def run(folder, n, scenario, seconds, settle, server_bin, bots_bin, extra_config="",
-        bots_nice=0, hostile=0):
+        bots_nice=0, hostile=0, profile=False):
     folder.mkdir(parents=True)
     port, metrics = free_port(), free_port()
     while metrics == port:
@@ -116,6 +116,7 @@ metrics-bind = "127.0.0.1:{metrics}"
                 start = time.monotonic()
                 powered = False
                 attack = None
+                perf = None
                 combat_started = False
                 first_stages = last_stages = None
                 try:
@@ -139,6 +140,14 @@ metrics-bind = "127.0.0.1:{metrics}"
                         except OSError:
                             values = {}
                         walking = "WALKING" in (folder / "bots.log").read_text(errors="replace")
+                        if walking and profile and perf is None:
+                            with (folder / "perf.log").open("w") as perf_log:
+                                perf = subprocess.Popen([
+                                    "perf", "record", "-F", "199", "-e", "cycles:u",
+                                    "--switch-events", "--call-graph", "dwarf,4096",
+                                    "-p", str(server.pid), "-o", folder / "perf.data",
+                                    "--", "sleep", str(max(1, seconds - 2)),
+                                ], stdout=perf_log, stderr=subprocess.STDOUT)
                         if hostile and walking and attack is None:
                             attack = subprocess.Popen(
                                 ["nice", "-n", str(bots_nice), sys.executable,
@@ -171,7 +180,11 @@ metrics-bind = "127.0.0.1:{metrics}"
                         raise RuntimeError("incomplete bot run")
                     if first_stages and last_stages[0] > first_stages[0]:
                         write_stages(folder / "stages.csv", first_stages, last_stages)
+                    if perf and perf.wait(timeout=10):
+                        raise RuntimeError("perf record failed")
                 finally:
+                    if perf:
+                        stop(perf)
                     stop(bots)
                     if attack:
                         stop(attack)
@@ -198,6 +211,8 @@ if __name__ == "__main__":
                              "processor first, as if the players were elsewhere")
     parser.add_argument("--hostile", type=int, default=0,
                         help="that many clients of tools/hostile_load.py beside the bots")
+    parser.add_argument("--profile", action="store_true",
+                        help="record server cycles and thread switches in a separate diagnostic run")
     args = parser.parse_args()
     reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
     if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
@@ -208,6 +223,8 @@ if __name__ == "__main__":
         parser.error("comparisons need a full tick metrics window after all bots start")
     if args.baseline_server and reps < 5:
         parser.error("comparisons need at least five repetitions per server")
+    if args.profile and args.baseline_server:
+        parser.error("profiling perturbs timings and is for diagnostic runs only")
     failures = []
     for count in args.loads:
         measurements = {}
@@ -225,7 +242,7 @@ if __name__ == "__main__":
                 try:
                     run(directory, count, args.scenario, args.seconds, args.settle,
                         binary.resolve(), args.bots.resolve(), args.config, args.bots_nice,
-                        args.hostile)
+                        args.hostile, args.profile)
                     with (directory / "samples.csv").open() as stream:
                         rows = list(csv.DictReader(stream))
                     walking = [row for row in rows if row["walking"] == "1"]
