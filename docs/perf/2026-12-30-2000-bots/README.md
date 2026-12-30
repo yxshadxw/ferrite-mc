@@ -11,11 +11,44 @@ global tick: chat, tab list, tracking. Players and mobs run in region ticks, rep
 them with earlier reports.
 
 **Not reached.** With 2,000 bots the p99 is above the 50 ms aimed for in every scenario on this machine, and
-outside combat the mean tick and the memory with 800 bots did not fall by the 30 % aimed for. At 400 and
-100 bots outside combat the differences are within the spread of the runs. Combat is where it helped: with
-800 bots the slowest region went from 6 to 20 ticks per second.
+outside combat the mean tick with 800 bots did not fall by the 30 % aimed for. Peak memory with 800 bots did.
+Combat is where the tick gained most: with 800 bots the slowest region went from 6 to 20 ticks per second.
 
-## 2000 bots
+## The final build
+
+After the runs below, three changes followed: tracking stays on its fast paths while someone is dead or
+spectating, path finding reads block hazards from a table, and Linux no longer fills freed memory with large
+pages again. The scenarios most affected were measured again, five alternating runs of the same "before" and of
+`6e0cecf9`.
+
+| Bots | Scenario | Build | Region average ms | Region p99 ms | Region TPS | Server CPU, cores | Peak memory MiB |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 2000 | spread | before | 48.9 (46.5 to 55.7) | 174.3 (148.9 to 189.3) | 20.0 (19.9 to 20.0) | 2.87 (2.85 to 2.94) | 3381 (3092 to 3637) |
+| 2000 | spread | after | 49.9 (48.8 to 54.0) | 120.7 (112.5 to 129.6) | 20.0 (18.6 to 20.0) | 2.61 (2.58 to 2.72) | 1710 (1661 to 1735) |
+| 2000 | combat | before | — | — | — | 2.58 (2.54 to 2.67) | 2969 (2964 to 3137) |
+| 2000 | combat | after | 57.2 (53.0 to 63.1) | 124.5 (108.6 to 150.7) | 18.4 (16.5 to 18.9) | 1.82 (1.79 to 1.87) | 1776 (1716 to 1794) |
+| 800 | group | before | 18.4 (17.2 to 19.4) | 30.3 (28.3 to 36.8) | 20.0 (20.0 to 20.0) | 0.80 (0.75 to 0.89) | 1546 (1450 to 1848) |
+| 800 | group | after | 19.7 (17.4 to 20.5) | 29.4 (28.4 to 31.2) | 20.0 (20.0 to 20.0) | 0.85 (0.77 to 0.89) | 935 (926 to 949) |
+| 800 | spread | before | 32.1 (29.1 to 35.1) | 96.5 (81.5 to 106.7) | 20.0 (20.0 to 20.0) | 1.93 (1.60 to 2.07) | 1669 (1580 to 1692) |
+| 800 | spread | after | 28.4 (25.4 to 32.8) | 78.9 (68.2 to 97.8) | 20.0 (20.0 to 20.0) | 1.18 (0.94 to 1.40) | 989 (987 to 1001) |
+| 800 | explore | before | 29.0 (25.8 to 33.1) | 76.9 (63.5 to 103.3) | 20.0 (20.0 to 20.0) | 2.71 (2.53 to 2.74) | 1709 (1479 to 2000) |
+| 800 | explore | after | 28.9 (27.7 to 29.7) | 78.3 (66.0 to 87.0) | 20.0 (20.0 to 20.0) | 2.11 (2.06 to 2.19) | 996 (986 to 999) |
+| 800 | combat | before | 94.8 (92.6 to 97.4) | 872.1 (567.9 to 1031.8) | 6.1 (6.0 to 6.3) | 2.61 (2.45 to 2.67) | 1705 (1538 to 2027) |
+| 800 | combat | after | 26.3 (25.5 to 27.5) | 162.1 (145.0 to 188.0) | 20.0 (20.0 to 20.0) | 1.22 (1.15 to 1.28) | 973 (966 to 1004) |
+| 800 | redstone | before | 17.2 (16.1 to 19.0) | 35.0 (31.8 to 47.8) | 20.0 (20.0 to 20.0) | 0.83 (0.76 to 0.91) | 1400 (1378 to 1692) |
+| 800 | redstone | after | 19.1 (17.3 to 19.4) | 38.2 (32.5 to 38.4) | 20.0 (20.0 to 20.0) | 0.84 (0.79 to 0.88) | 885 (866 to 920) |
+| 100 | group | before | 7.3 (6.7 to 8.1) | 11.8 (10.8 to 23.3) | 20.0 (20.0 to 20.0) | 0.28 (0.24 to 0.30) | 713 (688 to 727) |
+| 100 | group | after | 8.1 (7.3 to 8.7) | 11.6 (10.8 to 14.4) | 20.0 (20.0 to 20.0) | 0.30 (0.27 to 0.30) | 460 (456 to 473) |
+
+- Peak memory is 37 to 43 % lower with 800 bots, 40 to 49 % with 2,000 and 35 % with 100.
+- Without large pages the tick costs about 1 ms more where little else changed (group and redstone, and 100
+  bots); the ranges overlap. `MIMALLOC_ALLOW_THP=1` brings the pages and their memory back.
+- The table for path finding does not show here: these runs are too short to reach the first night. In a long
+  run with 100 bots beside 50 misbehaving clients, the region average at night went from about 30 to 15 ms.
+
+## The first runs
+
+### 2000 bots
 
 | Scenario | Build | Region average ms | Region p99 ms | Region TPS | Server CPU, cores | Peak memory MiB |
 |---|---|---:|---:|---:|---:|---:|
@@ -30,7 +63,7 @@ outside combat the mean tick and the memory with 800 bots did not fall by the 30
 | redstone | before | 44.7 (42.1 to 52.5) | 138.8 (126.4 to 152.6) | 20.0 (20.0 to 20.0) | 2.24 (2.14 to 2.51) | 2853 (2750 to 2984) |
 | redstone | after | 38.6 (32.9 to 41.5) | 108.1 (100.2 to 129.6) | 20.0 (20.0 to 20.0) | 1.92 (1.65 to 1.97) | 2329 (2298 to 2751) |
 
-## 800 bots
+### 800 bots
 
 | Scenario | Build | Region average ms | Region p99 ms | Region TPS | Server CPU, cores | Peak memory MiB |
 |---|---|---:|---:|---:|---:|---:|
@@ -45,7 +78,7 @@ outside combat the mean tick and the memory with 800 bots did not fall by the 30
 | redstone | before | 18.0 (16.6 to 18.8) | 44.2 (30.5 to 53.3) | 20.0 (20.0 to 20.0) | 0.85 (0.76 to 0.88) | 1371 (1349 to 1588) |
 | redstone | after | 17.5 (16.4 to 19.3) | 39.4 (30.3 to 44.3) | 20.0 (20.0 to 20.0) | 0.81 (0.78 to 0.85) | 1400 (1302 to 1446) |
 
-## 400 bots
+### 400 bots
 
 | Scenario | Build | Region average ms | Region p99 ms | Region TPS | Server CPU, cores | Peak memory MiB |
 |---|---|---:|---:|---:|---:|---:|
@@ -54,7 +87,7 @@ outside combat the mean tick and the memory with 800 bots did not fall by the 30
 | combat | before | 24.4 (21.8 to 26.3) | 107.9 (89.0 to 171.8) | 20.0 (20.0 to 20.0) | 0.98 (0.87 to 1.05) | 1307 (1146 to 1615) |
 | combat | after | 12.9 (12.3 to 14.6) | 52.5 (47.1 to 63.1) | 20.0 (20.0 to 20.0) | 0.66 (0.63 to 0.75) | 1298 (1232 to 1380) |
 
-## 100 bots
+### 100 bots
 
 | Scenario | Build | Region average ms | Region p99 ms | Region TPS | Server CPU, cores | Peak memory MiB |
 |---|---|---:|---:|---:|---:|---:|

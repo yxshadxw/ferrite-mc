@@ -127,9 +127,11 @@ metrics-bind = "127.0.0.1:{metrics}"
                             data = (*usage(server), *usage(bots))
                             resident = resident_kib(server)
                         except (OSError, StopIteration):
-                            if bots.poll() is not None:
-                                break
-                            raise
+                            # Bots that are just ending have no memory left to report.
+                            if server.poll() is not None:
+                                raise
+                            bots.wait(timeout=10)
+                            break
                         try:
                             with urllib.request.urlopen(f"http://127.0.0.1:{metrics}/metrics", timeout=1) as response:
                                 values = dict(line.rsplit(" ", 1) for line in response.read().decode().splitlines()
