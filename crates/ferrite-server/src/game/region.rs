@@ -20666,11 +20666,7 @@ impl Region {
                     )
                 });
             let minimum_charge = combat::minimum_attack_charge(&stack);
-            let pvp_enabled = ctx
-                .rules
-                .lock()
-                .map(|r| SurvivalRules::from(&r).pvp)
-                .unwrap_or(true);
+            let pvp_enabled = self.survival_rules(ctx).pvp;
             let attacker_entity_id = p.entity;
             let attacker_ground = p.ground;
             let attacker_sprinting = p.survival.sprinting;
@@ -21268,11 +21264,7 @@ impl Region {
         if !self.players.values().any(|p| p.using_kinetic) {
             return;
         }
-        let pvp_enabled = ctx
-            .rules
-            .lock()
-            .map(|rules| SurvivalRules::from(&rules).pvp)
-            .unwrap_or(true);
+        let pvp_enabled = self.survival_rules(ctx).pvp;
         let ids: Vec<Uuid> = self.players.keys().copied().collect();
         for uuid in ids {
             let Some((stack, using, dead, gamemode, ticks, yaw, pitch, pos, velocity)) = self
@@ -28722,6 +28714,15 @@ impl Region {
     }
 
     #[cfg(test)]
+    /// The rules this tick read, or a fresh reading when a game rule changed since. Reading all
+    /// of them takes a lock and a lookup by name for each, too slow to repeat for every attack.
+    fn survival_rules(&self, ctx: &TickContext) -> SurvivalRules {
+        match self.rules_snapshot {
+            Some((cached, rules, ..)) if cached == ferrite_command::gamerule::revision() => rules,
+            _ => SurvivalRules::from(&*ctx.rules.lock().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+
     pub fn tick(&mut self, ctx: &TickContext) {
         self.tick_with(ctx, |_| {});
     }
@@ -29233,9 +29234,7 @@ impl Region {
         // Vanilla `FireBlock.tick` runs on scheduled ticks and changes blocks through the same
         // neighbor-update path as any other block change.
         self.fire.reach = super::fire::Reach {
-            radius: (ctx.rules.lock())
-                .map(|rules| SurvivalRules::from(&rules).fire_spread_radius_around_player)
-                .unwrap_or(128),
+            radius: rules.fire_spread_radius_around_player,
             players: (self.players.values().filter(|p| p.gamemode != 3))
                 .map(|p| ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]))
                 .collect(),
