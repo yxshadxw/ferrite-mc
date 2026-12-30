@@ -2511,7 +2511,9 @@ fn create_world_scheduler(
         .expect("a ticking world needs a chunk source");
     let fluid_tracking = ctx.tracking.clone();
     let region_profiler = Arc::clone(&profiler);
+    let runtime = tokio::runtime::Handle::try_current().ok();
     let tick = move |region: &mut Region| {
+        let _wakes = runtime.clone().map(ferrite_net::game::WakeBatch::new);
         let now = std::time::Instant::now();
         let slot = region_profiler.region_slot(&mut region.profile_slot);
         region
