@@ -5,6 +5,7 @@
 use ferrite_math::fx::FxMap as FastMap;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -47,8 +48,23 @@ pub struct ClientSettings {
     pub particle_status: i32,
 }
 
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Goes up after any player's settings changed.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
+
 pub fn record(player: Uuid, settings: ClientSettings) {
     shard_for(player).lock().entry(player).or_default().settings = Some(settings);
+    REVISION.fetch_add(1, Ordering::Release);
+}
+
+/// Whether the main hand is the left one, and the model parts shown.
+pub fn appearance(player: Uuid) -> Option<(bool, u8)> {
+    let table = shard_for(player).lock();
+    let settings = table.get(&player)?.settings.as_ref()?;
+    Some((settings.left_handed, settings.skin_parts))
 }
 
 pub fn get(player: Uuid) -> Option<ClientSettings> {
@@ -60,6 +76,7 @@ pub fn get(player: Uuid) -> Option<ClientSettings> {
 
 pub fn forget(player: Uuid) {
     shard_for(player).lock().remove(&player);
+    REVISION.fetch_add(1, Ordering::Release);
 }
 
 /// The host name and port the client typed to connect (the handshake's `server_address` and

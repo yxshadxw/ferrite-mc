@@ -78,6 +78,8 @@ pub struct Containers {
     pub(super) prepared: (Vec<ItemStack>, String),
     /// Per-player 27-slot Ender Chest inventory (`Player.enderChestInventory`).
     pub ender_chest: [ItemStack; 27],
+    /// Goes up with every change to `ender_chest`.
+    pub(super) ender_changes: u64,
     /// Mobs poured out of their buckets this tick, spawned by the region: kind, position and
     /// the bucket that held them.
     pub released: Vec<(ferrite_entity::mob::MobKind, [f64; 3], ItemStack)>,
@@ -198,6 +200,7 @@ impl Default for Containers {
             title: String::new(),
             prepared: Default::default(),
             ender_chest: std::array::from_fn(|_| ItemStack::empty()),
+            ender_changes: 0,
         }
     }
 }
@@ -425,7 +428,7 @@ impl Player {
     /// the owning region thread and syncs the client menu/held slot.
     pub fn apply_host_inventory(&mut self, inventory: PlayerInventory) {
         let selected_changed = self.inventory.selected != inventory.selected;
-        self.inventory = inventory;
+        self.inventory.replace(inventory);
         if selected_changed {
             send(
                 self,
@@ -822,7 +825,7 @@ impl Player {
                     .as_mut()
                     .unwrap_or(&mut self.menus.inventory);
                 *menu = start.menu;
-                self.inventory = start.inventory;
+                self.inventory.replace(start.inventory);
                 let full = menu.broadcast_full_state(&self.inventory);
                 emit(self, vec![full]);
                 return;
@@ -1356,6 +1359,7 @@ impl Player {
             && menu.container().len() == self.menus.ender_chest.len()
         {
             self.menus.ender_chest.clone_from_slice(menu.container());
+            self.menus.ender_changes += 1;
         }
         if let OpenAt::EntityChest(entity_id) = at {
             super::entity_chest::store_open(entity_id, menu.container());

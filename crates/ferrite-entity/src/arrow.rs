@@ -1805,9 +1805,7 @@ pub fn pick_up_arrows(
     picker: &mut crate::item::Picker<'_>,
     sink: &mut crate::tracker::Sink<'_>,
 ) -> bool {
-    let p = picker.pos;
-    let area = AABB::new(p.x - 0.3, p.y, p.z - 0.3, p.x + 0.3, p.y + 1.8, p.z + 0.3)
-        .inflate(1.0, 0.5, 1.0);
+    let area = picker.area();
     let mut changed = false;
     for key in store.query_vec(area) {
         let Some(data) = store.data(key) else {

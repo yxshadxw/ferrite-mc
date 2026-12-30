@@ -5,6 +5,7 @@ use crate::EntityKey;
 use crate::physics::BlockGetter;
 use crate::store::{EntityStore, Flags};
 use crate::vehicle::{is_boat_name, is_minecart_name};
+use ferrite_math::fx::FxMap;
 use ferrite_math::{AABB, Vec3};
 use uuid::Uuid;
 
@@ -449,6 +450,39 @@ impl<B: BlockGetter> BlockGetter for Among<'_, B> {
     }
 }
 
+/// Which persons are near a place, so that a mob does not look at every player.
+struct Cells(FxMap<(i32, i32), Vec<usize>>);
+
+impl Cells {
+    fn covered(area: AABB) -> impl Iterator<Item = (i32, i32)> {
+        let cell = |v: f64| (v.floor() as i32) >> 2;
+        let (west, east) = (cell(area.min.x), cell(area.max.x));
+        let (north, south) = (cell(area.min.z), cell(area.max.z));
+        (west..=east).flat_map(move |x| (north..=south).map(move |z| (x, z)))
+    }
+
+    fn of(people: &[Person]) -> Self {
+        let mut cells: FxMap<_, Vec<usize>> = FxMap::default();
+        for (index, person) in people.iter().enumerate() {
+            for cell in Self::covered(person.bounds) {
+                cells.entry(cell).or_default().push(index);
+            }
+        }
+        Self(cells)
+    }
+
+    /// The persons that may touch `area`, in their own order.
+    fn at(&self, area: AABB, found: &mut Vec<usize>) {
+        found.clear();
+        if self.0.is_empty() {
+            return;
+        }
+        found.extend(Self::covered(area).flat_map(|cell| self.0.get(&cell).into_iter().flatten()));
+        found.sort_unstable();
+        found.dedup();
+    }
+}
+
 /// `LivingEntity.pushEntities` of every mob: it pushes what it touches. Returns the mobs that
 /// more than `limit` others stand in this tick (`max_entity_cramming`), which hurts them.
 pub fn mobs_push(
@@ -459,6 +493,8 @@ pub fn mobs_push(
 ) -> Vec<EntityKey> {
     let mut crammed = Vec::new();
     let mut near = Vec::new();
+    let cells = Cells::of(riders.people());
+    let mut found = Vec::new();
     for dense in 0..store.len() {
         let key = store.keys()[dense];
         let data = store.data_at(dense);
@@ -479,11 +515,11 @@ pub fn mobs_push(
             Body::Entity(other) => pushable(store, *other, riders),
             Body::Person(_) => true,
         });
-        let people = riders.people().iter();
+        cells.at(bounds, &mut found);
         near.extend(
-            people
+            (found.iter().map(|&index| riders.people()[index]))
                 .filter(|person| person.bounds.intersects(bounds))
-                .map(|&person| Body::Person(person)),
+                .map(Body::Person),
         );
         if limit > 0
             && near.len() >= limit
@@ -510,6 +546,41 @@ mod tests {
 
     fn nobody(_: Uuid) -> bool {
         false
+    }
+
+    #[test]
+    fn cells_find_everyone_who_touches() {
+        let mut rng = crate::Rng::new(5);
+        let mut place = |reach: f64| (rng.next_f64() - 0.5) * reach;
+        let around = |x: f64, z: f64, half: f64| {
+            AABB::new(x - half, 64.0, z - half, x + half, 65.8, z + half)
+        };
+        let people: Vec<Person> = (0..300)
+            .map(|_| {
+                let (x, z) = (place(60.0), place(60.0));
+                Person {
+                    uuid: Uuid::nil(),
+                    pos: Vec3::new(x, 64.0, z),
+                    bounds: around(x, z, 0.3),
+                }
+            })
+            .collect();
+        let cells = Cells::of(&people);
+        let mut found = Vec::new();
+        let mut touched = 0;
+        for size in [0.2, 0.7, 2.0, 9.0] {
+            for _ in 0..200 {
+                let area = around(place(60.0), place(60.0), size);
+                cells.at(area, &mut found);
+                found.retain(|&i| people[i].bounds.intersects(area));
+                let all: Vec<usize> = (0..people.len())
+                    .filter(|&i| people[i].bounds.intersects(area))
+                    .collect();
+                assert_eq!(found, all);
+                touched += all.len();
+            }
+        }
+        assert!(touched > 100);
     }
 
     #[test]

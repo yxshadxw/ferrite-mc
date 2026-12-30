@@ -3042,7 +3042,7 @@ impl Player {
             return false;
         };
         self.close_container("UNKNOWN");
-        self.inventory = saved.inventory();
+        self.inventory.replace(saved.inventory());
         self.menus
             .inventory
             .set_carried(ferrite_item::ItemStack::empty());
@@ -4947,6 +4947,7 @@ impl Player {
         match slot {
             200..=226 => {
                 self.menus.ender_chest[usize::from(slot.unsigned_abs()) - 200] = stack;
+                self.menus.ender_changes += 1;
             }
             499 => self.menus.current().set_carried(stack),
             // The grid of the inventory menu starts behind its result slot.
@@ -5987,9 +5988,21 @@ impl Player {
             (true, false) => super::survival::UnderwaterAir::Hold,
             (true, true) => super::survival::UnderwaterAir::Refill,
         };
-        let feet_slot = self.inventory.get(ferrite_inventory::FEET);
-        let frost_walker = if self.ground && !feet_slot.is_empty() {
-            combat::frost_walker_level(feet_slot)
+        let frost_walker = if self.ground {
+            let revision = self.inventory.revision();
+            match self.look.frost_walker {
+                Some((seen, level)) if seen == revision => level,
+                _ => {
+                    let boots = self.inventory.get(ferrite_inventory::FEET);
+                    let level = if boots.is_empty() {
+                        0
+                    } else {
+                        combat::frost_walker_level(boots)
+                    };
+                    self.look.frost_walker = Some((revision, level));
+                    level
+                }
+            }
         } else {
             0
         };
@@ -6125,7 +6138,8 @@ impl Player {
             self.survival.fall_steps = steps;
         }
         let below = blocks.block_state(feet[0], (self.pos[1] - 0.2).floor() as i32, feet[2]);
-        let (fall_ground, spike) = if self.ground {
+        // Only a landing asks what the ground is like.
+        let (fall_ground, spike) = if self.ground && self.survival.may_land(self.pos[1]) {
             self.landing_ground(below)
         } else {
             Default::default()
@@ -9874,7 +9888,7 @@ impl Region {
                 selected: player.inventory.selected_slot() as i32,
                 hurt_guard: player.survival.hurt_guard().map(f32::to_bits),
                 stance,
-                numbers: super::player_nbt::Numbers::of(player),
+                numbers: super::player_nbt::Numbers::of(player, state.game_time),
                 inventory: player.inventory.revision(),
             };
             let kept = player.kept_data();
@@ -14716,9 +14730,20 @@ impl Region {
             let mut state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
             let now = state.game_time;
             let status = state.more.sleep.entry(ctx.world_id).or_default();
-            for p in self.players.values() {
+            for p in self.players.values_mut() {
                 let asleep = p.sleeping.is_some().then_some(p.survival.sleep_ticks);
-                status.report(p.uuid, p.gamemode == 3, asleep, now);
+                let spectator = p.gamemode == 3;
+                // Who stays awake is said again now and then, before it counts as gone.
+                let same = p.look.awake_told.is_some_and(|(world, told, at)| {
+                    world == ctx.world_id
+                        && told == spectator
+                        && (now - at).abs() < super::bed::REPORT_TICKS
+                });
+                if asleep.is_none() && same {
+                    continue;
+                }
+                p.look.awake_told = asleep.is_none().then_some((ctx.world_id, spectator, now));
+                status.report(p.uuid, spectator, asleep, now);
             }
             let news = status.update(percentage, now);
             let mut time = None;
@@ -23349,6 +23374,9 @@ impl Region {
                 inventory: &mut p.inventory,
                 infinite: p.gamemode == 1,
             };
+            if !picker.reaches_any(&self.entities) {
+                continue;
+            }
             let picked =
                 item::pick_up_items(&mut self.entities, &mut picker, &mut |viewer, bytes| {
                     sent.push((viewer, bytes.to_vec()))
@@ -27057,6 +27085,12 @@ impl Region {
     }
 
     fn tick_potion_clouds(&mut self) {
+        if self.potion_clouds.is_empty() {
+            for p in self.players.values_mut() {
+                p.look.breath_near = false;
+            }
+            return;
+        }
         let near: Vec<(Uuid, bool)> = self
             .players
             .values()
@@ -27069,9 +27103,6 @@ impl Region {
             if let Some(p) = self.players.get_mut(&uuid) {
                 p.look.breath_near = near;
             }
-        }
-        if self.potion_clouds.is_empty() {
-            return;
         }
         let mut candidates: Vec<(Uuid, [f64; 3], f64, f64, bool)> = self
             .players
@@ -36470,7 +36501,7 @@ mod tests {
         let view = |region: &mut Region| {
             let mut state = ctx.state.lock().unwrap();
             region.publish_player_data(&mut state);
-            let tag = super::super::commands_data::player_tag(&state.players[0]);
+            let tag = super::super::commands_data::player_tag(&state.players[0], state.game_time);
             let ferrite_nbt::Tag::Compound(map) = tag else {
                 panic!("a compound")
             };
@@ -36500,6 +36531,45 @@ mod tests {
         // An effect that ran out leaves the view too.
         region.players.get_mut(&uuid).unwrap().clear_effects();
         assert!(!view(&mut region).contains_key("active_effects"));
+    }
+
+    /// A player who does nothing is not published again every tick, and a counted change is.
+    #[test]
+    fn an_idle_player_keeps_its_published_view() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let uuid = Uuid::from_u128(0x90b);
+        ctx.state.lock().unwrap().join(uuid, "Tester".into(), 0, 20);
+        let p = test_player(uuid, 3011, [1.5, 64.0, 0.5], 0, &ctx);
+        region.players.insert(uuid, p);
+        let mut state = ctx.state.lock().unwrap();
+        region.publish_player_data(&mut state);
+        let numbers = |state: &super::super::commands::GameState| state.players[0].numbers;
+        let first = numbers(&state);
+        for _ in 0..3 {
+            state.game_time += 1;
+            let p = region.players.get_mut(&uuid).unwrap();
+            p.survival.since_warning += 1;
+            assert!(p.kept_data().is_none());
+            region.publish_player_data(&mut state);
+            assert!(numbers(&state) == first);
+        }
+        let shown = |state: &super::super::commands::GameState| {
+            let entry = &state.players[0];
+            ferrite_nbt::snbt::format(&super::super::commands_data::player_tag(
+                entry,
+                state.game_time,
+            ))
+        };
+        let text = shown(&state);
+        assert!(text.contains("ticks_since_last_warning:3"), "{text}");
+        let p = region.players.get_mut(&uuid).unwrap();
+        let mut items = p.ender_items().to_vec();
+        items[4] = ferrite_item::ItemStack::from_name("minecraft:stone").unwrap();
+        p.menus.ender_chest.clone_from_slice(&items);
+        p.menus.ender_changes += 1;
+        region.publish_player_data(&mut state);
+        assert!(shown(&state).contains("Slot:4b"));
     }
 
     /// `ServerPlayer.checkMovementStatistics` and `Player.jumpFromGround`.
@@ -38633,7 +38703,10 @@ mod tests {
         let state = ctx.state.lock().unwrap();
         let entry = &state.players[0];
         assert_eq!(entry.xp_total, 42);
-        let text = ferrite_nbt::snbt::format(&super::super::commands_data::player_tag(entry));
+        let text = ferrite_nbt::snbt::format(&super::super::commands_data::player_tag(
+            entry,
+            state.game_time,
+        ));
         assert!(text.contains("Slot:3b"), "{text}");
         assert!(text.contains("count:5"), "{text}");
     }
