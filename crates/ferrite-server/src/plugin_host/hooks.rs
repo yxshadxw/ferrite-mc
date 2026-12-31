@@ -95,6 +95,10 @@ impl HostHooks {
 /// What a player does reaches the plugins through [`ServerHooks::ask`]; the hooks of those events
 /// are for plugins that are not Bukkit's.
 impl ServerHooks for HostHooks {
+    fn reads_players(&self) -> bool {
+        true
+    }
+
     fn listens(&self, event: &str) -> bool {
         self.host.has_event_listener(event)
     }

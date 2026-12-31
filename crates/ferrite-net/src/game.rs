@@ -365,6 +365,54 @@ impl Chan {
         self.inner.lock()
     }
 }
+thread_local! {
+    /// The writers this thread owes a wake-up, while a [`WakeBatch`] is open on it.
+    static OWED_WAKES: std::cell::RefCell<Option<Vec<Arc<Chan>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Holds back the writer wake-ups of this thread's sends until it is dropped.
+///
+/// A tick thread is outside the runtime, so each wake-up from it goes through the runtime's
+/// shared queue: a lock and often a system call for every player, in every tick. The batch wakes
+/// them all from one task instead. Packets are queued as usual and keep their order.
+#[must_use]
+pub struct WakeBatch {
+    runtime: tokio::runtime::Handle,
+}
+
+impl WakeBatch {
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        OWED_WAKES.with_borrow_mut(|owed| *owed = Some(Vec::new()));
+        Self { runtime }
+    }
+}
+
+impl Drop for WakeBatch {
+    fn drop(&mut self) {
+        let owed = OWED_WAKES.with_borrow_mut(Option::take).unwrap_or_default();
+        if !owed.is_empty() {
+            drop(self.runtime.spawn(async move {
+                for chan in owed {
+                    chan.notify.notify_one();
+                }
+            }));
+        }
+    }
+}
+
+/// Wakes the writer of `chan`, or leaves that to the open [`WakeBatch`].
+fn wake_writer(chan: &Arc<Chan>) {
+    let held = OWED_WAKES.with_borrow_mut(|owed| {
+        owed.as_mut()
+            .map(|owed| owed.push(Arc::clone(chan)))
+            .is_some()
+    });
+    if !held {
+        chan.notify.notify_one();
+    }
+}
+
 /// Per-connection outbound queue. `send` never blocks: ticks push bytes and move on, and a
 /// client that stops reading gets its queue capped instead of growing without bound.
 #[derive(Debug)]
@@ -543,7 +591,11 @@ impl OutboundSender {
         };
         drop(inner);
         if wake {
-            chan.notify.notify_one();
+            if urgent {
+                chan.notify.notify_one();
+            } else {
+                wake_writer(&self.chan);
+            }
         }
         Ok(())
     }
@@ -1143,6 +1195,23 @@ mod queue_concurrency_tests {
             .send(Outbound::Packet(Arc::from([1u8].as_slice())))
             .unwrap_err();
         assert_eq!(err, SendError::Closed);
+    }
+
+    #[tokio::test]
+    async fn a_wake_batch_wakes_the_writer_when_it_is_dropped() {
+        let (tx, mut rx) = OutboundSender::channel(1024);
+        let waiting = tokio::spawn(async move { rx.next().await });
+        tokio::task::yield_now().await;
+        let batch = WakeBatch::new(tokio::runtime::Handle::current());
+        tx.send(Outbound::Packet(Arc::from([1u8].as_slice())))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "the wake-up is held back");
+        drop(batch);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the batch must wake the writer")
+            .unwrap();
     }
 
     /// While lingering, ordinary packets do not wake the consumer, but a disconnect and an

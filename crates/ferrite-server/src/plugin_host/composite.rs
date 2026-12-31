@@ -36,6 +36,10 @@ impl CompositeHooks {
 }
 
 impl ServerHooks for CompositeHooks {
+    fn reads_players(&self) -> bool {
+        self.layers.iter().any(|layer| layer.reads_players())
+    }
+
     fn listens(&self, event: &str) -> bool {
         self.layers.iter().any(|layer| layer.listens(event))
     }

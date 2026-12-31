@@ -155,6 +155,10 @@ impl ProfiledHooks {
 }
 
 impl ServerHooks for ProfiledHooks {
+    fn reads_players(&self) -> bool {
+        self.inner.reads_players()
+    }
+
     fn listens(&self, event: &str) -> bool {
         self.inner.listens(event)
     }

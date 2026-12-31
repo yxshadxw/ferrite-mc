@@ -583,7 +583,6 @@ impl EntityIndex {
                 && entry.meta_rev == meta_rev
                 && same_equip
                 && entry.effects_len == effects_len
-                && data.item.is_none()
                 && data.villager.is_none()
                 && data.firework.is_none()
                 && data.eye.is_none()
@@ -628,6 +627,12 @@ impl EntityIndex {
                 }
                 snap.data.fuse = data.fuse;
                 snap.data.burning = data.burning;
+                snap.data.stuck = data.stuck;
+                // An item's age and pickup delay change every tick. Only they are copied: an
+                // entity is several kilobytes, too much to clone for every item on the ground.
+                if data.item.is_some() {
+                    snap.data.item.clone_from(&data.item);
+                }
                 if !data.effects.is_empty() {
                     snap.data.effects = data.effects.clone();
                 }
@@ -916,6 +921,23 @@ mod tests {
         store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
         index.sync(&mut owned, &store, crate::game::Dimension::Overworld);
         assert!(index.get(uuid).is_none());
+    }
+
+    #[test]
+    fn a_later_publish_updates_the_age_of_an_item_in_place() {
+        let mut store = EntityStore::default();
+        let key = store.insert(record(0.5, 64.0, 0.5));
+        let uuid = store.data(key).unwrap().uuid;
+        store.data_mut(key).unwrap().item = Some(Default::default());
+
+        let mut index = EntityIndex::default();
+        let mut owned = std::collections::HashSet::new();
+        index.sync(&mut owned, &store, crate::game::Dimension::Overworld);
+        store.data_mut(key).unwrap().item.as_mut().unwrap().age = 7;
+        index.sync(&mut owned, &store, crate::game::Dimension::Overworld);
+
+        let snapshot = index.published[&uuid].snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.data.item.as_ref().unwrap().age, 7);
     }
 
     #[test]
