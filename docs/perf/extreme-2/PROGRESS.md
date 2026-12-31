@@ -42,3 +42,4 @@
 - PR 43의 `380e34d7`은 64개씩 깨우는 변경을 되돌렸다. `origin/main`에서 PR 병합 커밋 `43cf8b0b`를 확인하고, 관찰자 후보를 stash에 보존한 뒤 내 브랜치에 병합했다. 병합 직후 기준 커밋은 `ab168902`다.
 - 병합 전 관찰자 2쌍에서 전투 p99는 329.79–425.44 → 288.33–302.52ms, 흩어짐 p99는 106.44–141.89 → 97.76–103.38ms였다. 병합 전 실험으로 보관한다. [원시 표본](raw/observer-before-pr43-merge)
 - 세션 `74655`는 병합 직후의 release 기준판을 별도로 보관하고 stash의 후보를 복구해 같은 타깃으로 빌드한다. 이어서 2,000봇 전투·흩어짐·모임과 800봇 fixture·400봇 접속 폭주를 5쌍씩 AB/BA로 실행한다. 로그는 `target/extreme-2/observer-after-merge.log`와 `target/extreme-2/merged-observer/`에 있다.
+- 재개 시 기존 추출본과 fixture를 가리키던 링크가 끊어져 병합 후 첫 빌드가 실패했다. 필요한 추출 필드가 있는 로컬 자료와 fixture를 이 worktree의 무시된 `vanilla/` 아래에 복사했다. 동의된 EULA와 공식 JAR은 기존 로컬 파일을 사용한다. 재시작 세션은 `73712`이며 후보 stash의 객체 ID는 `de65b78bd7ed8eea22e7d3dc003eb956f324c464`다.
