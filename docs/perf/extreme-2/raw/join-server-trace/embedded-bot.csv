@@ -1,0 +1,2 @@
+run,completed_bots,join_p50_ms,join_p90_ms,join_p99_ms,join_max_ms,load1_before,load5_before,load15_before,load1_after,load5_after,load15_after
+1,400,2.371,12.545,23.626,26.993,0.54,1.61,2.85,0.47,1.47,2.76

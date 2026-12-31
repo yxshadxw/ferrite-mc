@@ -1,0 +1,10 @@
+run,phase,samples,median_ms,p99_ms,max_ms
+warm-embedded-1,event_queue,400,0.038,3.976,4.247
+warm-embedded-1,spawn_search,400,0.0055,0.024,0.048
+warm-embedded-1,prepare_login,400,0.049,0.144,2.961
+warm-embedded-1,prepare_position,400,0.011,0.038,0.046
+warm-embedded-1,region_handoff,400,0.041,0.422,1.199
+warm-embedded-1,writer_queue,400,0.137,0.577,1.349
+warm-embedded-1,writer_gather,400,1.346,3.04,6.358
+warm-embedded-1,first_write,400,0.091,0.34,0.674
+warm-embedded-1,server_play_total,400,1.7495,6.127,6.925
