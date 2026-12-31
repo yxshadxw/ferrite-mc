@@ -43,3 +43,6 @@
 - 병합 전 관찰자 2쌍에서 전투 p99는 329.79–425.44 → 288.33–302.52ms, 흩어짐 p99는 106.44–141.89 → 97.76–103.38ms였다. 병합 전 실험으로 보관한다. [원시 표본](raw/observer-before-pr43-merge)
 - 세션 `74655`는 병합 직후의 release 기준판을 별도로 보관하고 stash의 후보를 복구해 같은 타깃으로 빌드한다. 이어서 2,000봇 전투·흩어짐·모임과 800봇 fixture·400봇 접속 폭주를 5쌍씩 AB/BA로 실행한다. 로그는 `target/extreme-2/observer-after-merge.log`와 `target/extreme-2/merged-observer/`에 있다.
 - 재개 시 기존 추출본과 fixture를 가리키던 링크가 끊어져 병합 후 첫 빌드가 실패했다. 필요한 추출 필드가 있는 로컬 자료와 fixture를 이 worktree의 무시된 `vanilla/` 아래에 복사했다. 동의된 EULA와 공식 JAR은 기존 로컬 파일을 사용한다. 재시작 세션은 `73712`이며 후보 stash의 객체 ID는 `de65b78bd7ed8eea22e7d3dc003eb956f324c464`다.
+- 병합 후 기준 release 빌드가 완료됐다. `target/extreme-2/merged-baseline/`에 서버·봇과 SHA-256을 보관했다. 후보 소스를 복구했고 fmt가 통과했다. 관찰자 기능 테스트와 이후 AB/BA 측정은 같은 세션에 이어진다.
+- 이어서 비교할 위치 표시줄 초안은 `target/extreme-2/waypoint-draft/`에 있다. 수신자와 발신자가 모두 가까우면 한 번 계산한 경계로 거리 판정을 대신하고 같은 블록이나 청크에 머문 쌍을 건너뛴다. 범위, 차원, 장거리 방위각과 패킷 바이트 검증을 포함한 미빌드 초안이다.
+- 긴 틱과 접속 지연의 진단 초안은 각각 `target/extreme-2/tail-draft/`, `target/extreme-2/join-draft/`에 있다. 첫 초안은 프로파일 중 한 리전 틱의 구간 시간을 기록한다. 두 번째는 별도 봇 프로세스에서 TCP, 로그인, 설정 완료, 위치, 첫 청크를 기록한다. 현재 기준판과 관찰자 후보에는 적용하지 않았다.
