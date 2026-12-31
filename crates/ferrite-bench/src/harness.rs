@@ -2,6 +2,8 @@
 // recorded before 2026-11-29 used glibc malloc and read about 12% higher; do not compare across.
 #[path = "external_combat.rs"]
 mod external_combat;
+#[path = "join_timing.rs"]
+mod join_timing;
 
 use ferrite_net::{ServerConfig, serve};
 use ferrite_protocol::{
@@ -74,6 +76,7 @@ const FRAME_PREFIX: usize = 1024;
 
 struct Bot {
     stream: TcpStream,
+    join_timing: Option<Box<join_timing::JoinCapture>>,
     encoder: FrameEncoder,
     decoder: FrameDecoder,
     /// The last packet ids received, reported when the server closes the connection.
@@ -92,6 +95,9 @@ static PACKETS_RX: [std::sync::atomic::AtomicU64; 160] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 160];
 impl Drop for Bot {
     fn drop(&mut self) {
+        if let Some(capture) = self.join_timing.take() {
+            capture.finish();
+        }
         for (total, count) in PACKETS_RX.iter().zip(self.packets) {
             total.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
         }
@@ -162,6 +168,25 @@ impl Bot {
             };
             let mut body = frame;
             let id = VarInt::decode(&mut body).unwrap().0;
+            if let Some(capture) = &mut self.join_timing {
+                let timing = &mut capture.timing;
+                match id {
+                    PlayLogin::ID => {
+                        timing
+                            .play_login
+                            .get_or_insert_with(std::time::Instant::now);
+                    }
+                    PositionSync::ID => {
+                        timing.position.get_or_insert_with(std::time::Instant::now);
+                    }
+                    ChunkData::ID => {
+                        timing
+                            .first_chunk
+                            .get_or_insert_with(std::time::Instant::now);
+                    }
+                    _ => {}
+                }
+            }
             if let Some(count) = self.packets.get_mut(id as usize) {
                 *count += 1;
             }
@@ -230,12 +255,24 @@ impl Bot {
         }
     }
     async fn join(addr: std::net::SocketAddr, name: &str) -> Self {
+        Self::join_with_timing(addr, name, None).await
+    }
+
+    async fn join_with_timing(
+        addr: std::net::SocketAddr,
+        name: &str,
+        mut join_timing: Option<Box<join_timing::JoinCapture>>,
+    ) -> Self {
         let stream = TcpStream::connect(addr).await.unwrap();
+        if let Some(timing) = &mut join_timing {
+            timing.timing.connected = Some(std::time::Instant::now());
+        }
         // Like a real client: small login/configuration replies must not wait for Nagle's
         // delayed-ACK window, which adds ~40 ms to every join measured by this harness.
         stream.set_nodelay(true).unwrap();
         let mut b = Self {
             stream,
+            join_timing,
             encoder: FrameEncoder::default(),
             decoder: FrameDecoder::default(),
             recent: Default::default(),
@@ -263,6 +300,9 @@ impl Bot {
         b.decoder.set_compression(Some(256));
         let login = b.read().await;
         assert_eq!(VarInt::decode(&mut login.as_slice()).unwrap().0, 2);
+        if let Some(timing) = &mut b.join_timing {
+            timing.timing.login_success = Some(std::time::Instant::now());
+        }
         b.send(&LoginAcknowledged).await;
         // Other servers send only as far as the client says it can see.
         b.send(&ClientInformation {
@@ -289,10 +329,16 @@ impl Bot {
                 b.send(&ServerboundKnownPacks { packs: p.packs }).await;
             }
             if id == 3 {
+                if let Some(timing) = &mut b.join_timing {
+                    timing.timing.config_finish = Some(std::time::Instant::now());
+                }
                 break;
             }
         }
         b.send(&AcknowledgeFinishConfiguration).await;
+        if let Some(timing) = &mut b.join_timing {
+            timing.timing.config_ack = Some(std::time::Instant::now());
+        }
         b.until(PositionSync::ID).await;
         b.send(&PlayerLoaded).await;
         b
@@ -985,6 +1031,10 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
         .unwrap_or(10);
     BYTES_RX.store(0, std::sync::atomic::Ordering::Relaxed);
     let join_ms = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(n)));
+    let timing_path = std::env::var_os("BOTS_JOIN_CSV").map(std::path::PathBuf::from);
+    let timings = timing_path
+        .as_ref()
+        .map(|_| std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(n))));
     // `BOTS_EXPLORE=<blocks per second>`: every bot flies straight away from the spawn in its own
     // direction, so the server has to generate, light, send and unload terrain all the time.
     let explore: Option<f64> = std::env::var("BOTS_EXPLORE")
@@ -1010,10 +1060,12 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
         let join_ms = join_ms.clone();
         let explored = explored.clone();
         let combat_ids = combat_ids.clone();
+        let timings = timings.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(i as u64 * stagger_ms)).await;
             let j0 = std::time::Instant::now();
-            let mut bot = Bot::join(addr, &format!("Bot{i}")).await;
+            let timing = timings.map(|rows| Box::new(join_timing::JoinCapture::new(i, j0, rows)));
+            let mut bot = Bot::join_with_timing(addr, &format!("Bot{i}"), timing).await;
             if let Some(ids) = &combat_ids {
                 ids[i].store(bot.entity_id, std::sync::atomic::Ordering::Release);
             }
@@ -1110,6 +1162,10 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
     let elapsed = start.elapsed().as_secs_f64();
     let received = BYTES_RX.load(std::sync::atomic::Ordering::Relaxed);
     print_dist("external bot join time", join_ms.lock().unwrap().clone());
+    if let (Some(path), Some(timings)) = (timing_path, timings) {
+        join_timing::write_csv(&path, std::mem::take(&mut *timings.lock().unwrap()))
+            .expect("write external bot join timings");
+    }
     if std::env::var("BOTS_PACKETS").as_deref() == Ok("1") {
         print_packets();
     }
