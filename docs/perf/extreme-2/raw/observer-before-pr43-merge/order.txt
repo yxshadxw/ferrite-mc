@@ -1,0 +1,8 @@
+combat baseline run 1 idle 94% load 2.12 3.46 6.20
+combat candidate run 1 idle 97% load 5.64 4.17 6.33
+combat candidate run 2 idle 98% load 8.32 5.06 6.55
+combat baseline run 2 idle 97% load 11.95 6.49 6.97
+spread baseline run 1 idle 98% load 12.50 7.32 7.23
+spread candidate run 1 idle 97% load 11.63 7.77 7.38
+spread candidate run 2 idle 98% load 13.14 8.61 7.68
+spread baseline run 2 idle 97% load 12.40 8.97 7.84
