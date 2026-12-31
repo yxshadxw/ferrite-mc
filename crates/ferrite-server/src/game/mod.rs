@@ -3875,7 +3875,7 @@ async fn run(
                        let border = command_state.lock().unwrap_or_else(|e| e.into_inner()).borders.of(start_dimension).clone();
                        let (dimension_spawn, radius) = spawn_finder::within_border(&border, dimension_spawn, radius, |x, z| first_source.spawn_height(x, z));
                        let roll = |bound: i32| (Uuid::new_v4().as_u128() % bound.max(1) as u128) as i32;
-                       let found = spawn_finder::find_spawn(&mut |x, y, z| first_source.block(x, y, z), dimension_spawn, radius, roll, start_dimension.min_y(), 319);
+                       let found = spawn_finder::find_first_spawn(first_source, dimension_spawn, radius, roll, start_dimension.min_y(), 319);
                        [f64::from(found[0]) + 0.5, f64::from(found[1]), f64::from(found[2]) + 0.5]
                    }, |s| s.pos);
                    let (start_yaw, start_pitch) = saved.as_ref().map_or((0.0, 0.0), |s| (s.yaw, s.pitch));

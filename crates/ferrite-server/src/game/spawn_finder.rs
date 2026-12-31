@@ -3,7 +3,11 @@
 //!
 //! Every function reads blocks through `get`, which answers `None` for a column it cannot read.
 
+mod column;
+
 use ferrite_data::block_props;
+
+pub(super) use column::find_first_spawn;
 
 /// Vanilla `ABSOLUTE_MAX_ATTEMPTS`.
 const MAX_ATTEMPTS: i64 = 1024;
@@ -103,21 +107,28 @@ pub(crate) fn find_spawn(
     min_y: i32,
     max_y: i32,
 ) -> [i32; 3] {
+    find_spawn_with(suggestion, radius, random, |x, z| {
+        respawn_pos(get, x, z, min_y, max_y).filter(|&pos| is_free(get, pos))
+    })
+    .unwrap_or_else(|| fixup_height(get, suggestion, min_y, max_y))
+}
+
+fn find_spawn_with(
+    suggestion: [i32; 3],
+    radius: i32,
+    random: impl FnOnce(i32) -> i32,
+    mut try_column: impl FnMut(i32, i32) -> Option<[i32; 3]>,
+) -> Option<[i32; 3]> {
     let side = i64::from(radius.max(0)) * 2 + 1;
     let count = side.saturating_mul(side).min(MAX_ATTEMPTS);
     let coprime = if count <= 16 { count - 1 } else { 17 };
     let offset = i64::from(random(count as i32));
-    for index in 0..count {
+    (0..count).find_map(|index| {
         let candidate = (offset + coprime * index) % count;
         let x = suggestion[0] + (candidate % side) as i32 - radius.max(0);
         let z = suggestion[2] + (candidate / side) as i32 - radius.max(0);
-        if let Some(pos) = respawn_pos(get, x, z, min_y, max_y)
-            && is_free(get, pos)
-        {
-            return pos;
-        }
-    }
-    fixup_height(get, suggestion, min_y, max_y)
+        try_column(x, z)
+    })
 }
 
 /// `Level.getWorldBorderAdjustedRespawnData` and the start of `findSpawn`: a world spawn outside
