@@ -1083,7 +1083,10 @@ impl Hoppers {
             // found nothing to move under, the hopper block, its enabled state, the block
             // entity and the neighbouring containers are unchanged. Skip the name lookup,
             // cooldown read and block-state reads; only nearby item entities can still wake it.
-            if self.idle.get(&pos) == Some(&scan_epoch(source, pos))
+            if self
+                .idle
+                .get(&pos)
+                .is_some_and(|&epoch| epoch == scan_epoch(source, pos))
                 && !entities_near(entities, pos)
                 && !vehicles_near(source, entities, pos)
             {
@@ -1119,8 +1122,10 @@ impl Hoppers {
                 self.settle(source, pos, stored);
                 continue;
             }
-            let epoch = scan_epoch(source, pos);
-            let idle = self.idle.get(&pos) == Some(&epoch);
+            let idle = self
+                .idle
+                .get(&pos)
+                .is_some_and(|&epoch| epoch == scan_epoch(source, pos));
             if idle && !entities_near(entities, pos) && !vehicles_near(source, entities, pos) {
                 self.settle(source, pos, stored);
                 continue;

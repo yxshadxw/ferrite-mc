@@ -1,0 +1,13 @@
+case,ticks,first_blocks_difference,first_entities_difference,first_containers_difference
+hopper line,81,,,
+hopper line sideways,91,,,
+hopper takes from above,91,,,
+hopper is locked,71,,,
+hopper clock,121,,,
+hopper picks items up,51,,,
+hopper sorter,91,,,
+hopper into a furnace,461,,,
+furnace into a hopper,51,,,
+hopper into a composter,121,,,
+hopper into a brewing stand,41,,,
+item on a hopper line,61,,,
