@@ -1,0 +1,51 @@
+{
+ "same": 397,
+ "total": 400,
+ "differing": [
+  {
+   "name": "seed 134",
+   "tick": 13,
+   "kind": "blocks",
+   "found": {
+    "blocks": 13
+   },
+   "chance": {
+    "entities": 13
+   },
+   "lines": [
+    "1 0 0: redstone_lamp[lit=false] / redstone_lamp[lit=true]",
+    "2 0 2: redstone_lamp[lit=false] / redstone_lamp[lit=true]"
+   ]
+  },
+  {
+   "name": "seed 200",
+   "tick": 27,
+   "kind": "blocks",
+   "found": {
+    "blocks": 27
+   },
+   "chance": {
+    "entities": 12
+   },
+   "lines": [
+    "2 0 5: redstone_wire[east=none,north=side,power=14,south=none,west=side] / redstone_wire[east=side,north=none,power=14,south=none,west=side]"
+   ]
+  },
+  {
+   "name": "seed 389",
+   "tick": 24,
+   "kind": "blocks",
+   "found": {
+    "blocks": 24
+   },
+   "chance": {
+    "entities": 6
+   },
+   "lines": [
+    "6 0 2: air / water[level=3]",
+    "7 0 3: air / water[level=3]",
+    "8 0 4: air / water[level=3]"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,114 @@
+{
+ "same": 233,
+ "total": 241,
+ "differing": [
+  {
+   "name": "torch chain 3",
+   "tick": 0,
+   "kind": "blocks",
+   "found": {
+    "blocks": 0
+   },
+   "chance": {},
+   "lines": [
+    "11 0 0: redstone_lamp[lit=false] / redstone_lamp[lit=true]"
+   ]
+  },
+  {
+   "name": "torch clock burns out",
+   "tick": 150,
+   "kind": "blocks",
+   "found": {
+    "blocks": 150
+   },
+   "chance": {},
+   "lines": [
+    "0 0 1: redstone_wire[east=none,north=side,power=0,south=side,west=none] / redstone_wire[east=none,north=side,power=10,south=side,west=none]",
+    "0 0 2: redstone_wire[east=side,north=side,power=0,south=none,west=none] / redstone_wire[east=side,north=side,power=11,south=none,west=none]",
+    "1 0 0: redstone_wall_torch[facing=east,lit=false] / redstone_wall_torch[facing=east,lit=true]",
+    "1 0 2: redstone_wire[east=side,north=none,power=0,south=none,west=side] / redstone_wire[east=side,north=none,power=12,south=none,west=side]",
+    "2 0 0: redstone_wire[east=none,north=none,power=0,south=side,west=side] / redstone_wire[east=none,north=none,power=15,south=side,west=side]",
+    "2 0 1: redstone_wire[east=none,north=side,power=0,south=side,west=none] / redstone_wire[east=none,north=side,power=14,south=side,west=none]",
+    "2 0 2: redstone_wire[east=none,north=side,power=0,south=none,west=side] / redstone_wire[east=none,north=side,power=13,south=none,west=side]"
+   ]
+  },
+  {
+   "name": "rails switch",
+   "tick": 0,
+   "kind": "blocks",
+   "found": {
+    "blocks": 0
+   },
+   "chance": {},
+   "lines": [
+    "1 0 1: rail[shape=east_west,waterlogged=false] / rail[shape=north_south,waterlogged=false]",
+    "2 0 1: rail[shape=north_west,waterlogged=false] / rail[shape=south_east,waterlogged=false]",
+    "3 0 1: rail[shape=north_south,waterlogged=false] / rail[shape=east_west,waterlogged=false]"
+   ]
+  },
+  {
+   "name": "observer clock",
+   "tick": 2,
+   "kind": "blocks",
+   "found": {
+    "blocks": 2
+   },
+   "chance": {},
+   "lines": [
+    "0 0 1: observer[facing=east,powered=true] / observer[facing=east,powered=false]"
+   ]
+  },
+  {
+   "name": "piston p lifts an item",
+   "tick": 2,
+   "kind": "entities",
+   "found": {
+    "entities": 2
+   },
+   "chance": {},
+   "lines": [
+    "Stone Motion: [0.0d, 0.0d, 0.0d] / [0.0d, -0.11760000228881835d, 0.0d]",
+    "Stone Pos: [3.0, 3.010000000000005, 3.0] / [3.0, 2.9000000000000057, 3.0]"
+   ]
+  },
+  {
+   "name": "piston P lifts an item",
+   "tick": 2,
+   "kind": "entities",
+   "found": {
+    "entities": 2
+   },
+   "chance": {},
+   "lines": [
+    "Stone Motion: [0.0d, 0.0d, 0.0d] / [0.0d, -0.11760000228881835d, 0.0d]",
+    "Stone Pos: [3.0, 3.010000000000005, 3.0] / [3.0, 2.9000000000000057, 3.0]"
+   ]
+  },
+  {
+   "name": "hopper into a furnace",
+   "tick": 6,
+   "kind": "blocks",
+   "found": {
+    "blocks": 6,
+    "containers": 6
+   },
+   "chance": {},
+   "lines": [
+    "0 0 0: furnace[facing=north,lit=false] / furnace[facing=north,lit=true]"
+   ]
+  },
+  {
+   "name": "water moves items",
+   "tick": 48,
+   "kind": "entities",
+   "found": {
+    "entities": 48
+   },
+   "chance": {},
+   "lines": [
+    "Oak Log Motion: [0.0011019721190720416d, 0.0d, 0.0011019721190720416d] / [0.001874102054864789d, 0.0d, 0.001874102054864789d]",
+    "Oak Log Pos: [9.451262917351144, 1.0, 8.351262917351125] / [9.449388815296274, 1.0, 8.34938881529626]"
+   ]
+  }
+ ]
+}
