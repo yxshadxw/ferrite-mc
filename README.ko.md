@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — Rust로 작성한 Minecraft Java 26.3 서버">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.3.0-d9480f?style=flat-square" alt="v1.3.0"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.3.1-d9480f?style=flat-square" alt="v1.3.1"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, 프로토콜 777"></a>
   <a href="#워크스페이스-28개-크레이트"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28개 워크스페이스 크레이트"></a>
@@ -57,6 +57,8 @@
 | 🚀 시작 | 새 서버의 포트가 열리자마자 접속한 플레이어가 가까운 25청크를 받는 시간이 0.70초에서 0.64초로 |
 
 자세한 내용: [릴리스 노트](docs/release-notes-v1.3.0.md).
+
+**1.3.1**은 Linux x86_64 배포 파일의 빌드 환경만 바꿨습니다. 1.3.0은 Ubuntu 26.04가 필요했지만 이제 Ubuntu 24.04(glibc 2.39) 이상에서 실행됩니다. 여기 수치는 1.3.0으로 잰 값입니다. [1.3.1 릴리스 노트](docs/release-notes-v1.3.1.md)를 참고하세요.
 
 ### 1.2.23 → 1.3.0
 

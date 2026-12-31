@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.3.0-d9480f?style=flat-square" alt="v1.3.0"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.3.1-d9480f?style=flat-square" alt="v1.3.1"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -57,6 +57,8 @@
 | 🚀 Start | A player who joins the moment a new server opens its port has the 25 nearest chunks after 0.64 s instead of 0.70 s |
 
 Details: [release notes](docs/release-notes-v1.3.0.md).
+
+**1.3.1** only changes how the Linux x86_64 package is built: it runs on Ubuntu 24.04 (glibc 2.39) and newer, where 1.3.0 needed 26.04. The figures here were measured with 1.3.0. See the [1.3.1 notes](docs/release-notes-v1.3.1.md).
 
 ### 1.2.23 → 1.3.0
 

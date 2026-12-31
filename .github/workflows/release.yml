@@ -41,8 +41,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux builds run on 24.04 so that the binaries start there and on anything newer
+          # (the check below holds them to its glibc).
           - platform: ubuntu-x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             kind: unix
             toolchain: stable
             python: python3
@@ -136,6 +138,19 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
         run: cargo build --release -p ferrite-server --bin ferrite-server
+
+      - name: Check the oldest glibc the Linux binaries need
+        if: matrix.kind == 'unix'
+        shell: bash
+        run: |
+          for bin in target/release/ferrite-server target/release/ferrite-bench; do
+            need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+            echo "$bin needs glibc $need"
+            if [ -z "$need" ] || [ "$(printf '%s\n2.39\n' "$need" | sort -V | tail -1)" != 2.39 ]; then
+              echo "::error::$bin needs glibc ${need:-unknown}; Ubuntu 24.04 has 2.39"
+              exit 1
+            fi
+          done
 
       - name: Package Unix release (${{ matrix.platform }})
         if: matrix.kind == 'unix'

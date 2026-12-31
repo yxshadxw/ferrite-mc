@@ -367,57 +367,36 @@ impl Chan {
 }
 thread_local! {
     /// The writers this thread owes a wake-up, while a [`WakeBatch`] is open on it.
-    static OWED_WAKES: std::cell::RefCell<Option<Owed>> = const { std::cell::RefCell::new(None) };
+    static OWED_WAKES: std::cell::RefCell<Option<Vec<Arc<Chan>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Writers woken together. A long tick hands them on in groups, so that the first queues drain
-/// while it is still filling the others.
-const WAKE_GROUP: usize = 64;
-
-struct Owed {
-    runtime: tokio::runtime::Handle,
-    writers: Vec<Arc<Chan>>,
-}
-
-impl Owed {
-    fn wake(&mut self) {
-        if self.writers.is_empty() {
-            return;
-        }
-        let writers = std::mem::take(&mut self.writers);
-        drop(self.runtime.spawn(async move {
-            for chan in writers {
-                chan.notify.notify_one();
-            }
-        }));
-    }
-}
-
-/// Holds back the writer wake-ups of this thread's sends until it is dropped, or until there is a
-/// group of them.
+/// Holds back the writer wake-ups of this thread's sends until it is dropped.
 ///
 /// A tick thread is outside the runtime, so each wake-up from it goes through the runtime's
 /// shared queue: a lock and often a system call for every player, in every tick. The batch wakes
-/// many from one task instead. Packets are queued as usual and keep their order.
+/// them all from one task instead. Packets are queued as usual and keep their order.
 #[must_use]
-pub struct WakeBatch(());
+pub struct WakeBatch {
+    runtime: tokio::runtime::Handle,
+}
 
 impl WakeBatch {
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
-        OWED_WAKES.with_borrow_mut(|owed| {
-            *owed = Some(Owed {
-                runtime,
-                writers: Vec::new(),
-            });
-        });
-        Self(())
+        OWED_WAKES.with_borrow_mut(|owed| *owed = Some(Vec::new()));
+        Self { runtime }
     }
 }
 
 impl Drop for WakeBatch {
     fn drop(&mut self) {
-        if let Some(mut owed) = OWED_WAKES.with_borrow_mut(Option::take) {
-            owed.wake();
+        let owed = OWED_WAKES.with_borrow_mut(Option::take).unwrap_or_default();
+        if !owed.is_empty() {
+            drop(self.runtime.spawn(async move {
+                for chan in owed {
+                    chan.notify.notify_one();
+                }
+            }));
         }
     }
 }
@@ -425,14 +404,9 @@ impl Drop for WakeBatch {
 /// Wakes the writer of `chan`, or leaves that to the open [`WakeBatch`].
 fn wake_writer(chan: &Arc<Chan>) {
     let held = OWED_WAKES.with_borrow_mut(|owed| {
-        let Some(owed) = owed else {
-            return false;
-        };
-        owed.writers.push(Arc::clone(chan));
-        if owed.writers.len() >= WAKE_GROUP {
-            owed.wake();
-        }
-        true
+        owed.as_mut()
+            .map(|owed| owed.push(Arc::clone(chan)))
+            .is_some()
     });
     if !held {
         chan.notify.notify_one();
