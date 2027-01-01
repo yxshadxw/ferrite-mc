@@ -522,16 +522,25 @@ impl Metadata {
         }
     }
 
+    /// Where the value of `index` is. Accessor indices run from 0 without gaps in nearly
+    /// every type, so the first look is almost always right and touches one item, not several.
+    #[inline]
+    fn find(&self, index: u8) -> Option<usize> {
+        let at = usize::from(index);
+        if self.items.get(at).is_some_and(|item| item.index == index) {
+            return Some(at);
+        }
+        self.items.binary_search_by_key(&index, |i| i.index).ok()
+    }
+
+    #[inline]
     pub fn get(&self, index: u8) -> Option<&MetaValue> {
-        self.items
-            .binary_search_by_key(&index, |i| i.index)
-            .ok()
-            .map(|at| &self.items[at].value)
+        self.find(index).map(|at| &self.items[at].value)
     }
 
     /// Sets a defined value; a changed value becomes dirty. Undefined indices are ignored.
     pub fn set(&mut self, index: u8, value: MetaValue) {
-        if let Ok(at) = self.items.binary_search_by_key(&index, |i| i.index)
+        if let Some(at) = self.find(index)
             && self.items[at].value != value
         {
             // Only a changed value un-shares the list from a published snapshot.
@@ -1324,6 +1333,22 @@ mod tests {
         data.set(item::ITEM, stone);
         assert!(!data.is_dirty());
         assert_eq!(data.non_default().len(), 1);
+    }
+
+    #[test]
+    fn values_are_found_with_and_without_gaps_before_them() {
+        let mut data = Metadata::default();
+        data.define(8, MetaValue::Int(8));
+        data.define(20, MetaValue::Int(20));
+        data.define(12, MetaValue::Int(12));
+        for index in 0..=u8::MAX {
+            let listed = data.items.iter().find(|item| item.index == index);
+            assert_eq!(data.get(index), listed.map(|item| &item.value), "{index}");
+        }
+        data.set(20, MetaValue::Int(21));
+        data.set(9, MetaValue::Int(9));
+        assert_eq!(data.get(20), Some(&MetaValue::Int(21)));
+        assert_eq!(data.get(9), None);
     }
 
     #[test]
