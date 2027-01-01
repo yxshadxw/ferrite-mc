@@ -38,7 +38,7 @@ struct Candidate {
     /// `None` for players.
     kind: Option<u16>,
     gamemode: Option<i32>,
-    tags: BTreeSet<String>,
+    tags: ferrite_entity::Tags,
     team: Option<String>,
     level: i32,
     /// `Entity.isAlive`: a dying mob and a player on the death screen aren't.
@@ -219,7 +219,7 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
             },
             kind: None,
             gamemode: Some(player.game_mode),
-            tags: player.tags.clone(),
+            tags: player.tags.clone().into(),
             team: player.team.clone(),
             level: player.xp_level,
             alive: player.health > 0.0,
@@ -628,7 +628,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             dimension: crate::game::Dimension::Overworld,
-            tags: BTreeSet::from(["boss".to_owned()]),
+            tags: BTreeSet::from(["boss".to_owned()]).into(),
             custom_name: Some("Boss".into()),
             health: None,
             attacker: None,

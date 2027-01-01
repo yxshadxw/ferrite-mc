@@ -11,7 +11,6 @@ use super::fx::{FxMap, FxSet};
 /// The UUIDs one region has published into the index.
 pub type OwnedSet = FxSet<Uuid>;
 use ferrite_entity::{EntityStore, Flags};
-use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// One entity as entity selectors see it. `tags` are the entity's `/tag` names.
@@ -26,7 +25,7 @@ pub struct CommandEntity {
     pub pitch: f32,
     /// The dimension whose region published this snapshot entry.
     pub dimension: super::Dimension,
-    pub tags: BTreeSet<String>,
+    pub tags: ferrite_entity::Tags,
     /// Custom name from NBT/metadata, when the entity has one.
     pub custom_name: Option<String>,
     /// What names it when it has no custom name.

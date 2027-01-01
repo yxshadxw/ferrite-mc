@@ -31,7 +31,7 @@ use ferrite_protocol::{
     Encode,
     packets::play::{MetaEntry, MetaValue},
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Chunk shift of a region section, matching `ferrite_region::Regionizer::default()`.
@@ -152,7 +152,7 @@ pub struct EntityData {
     /// The last paddle input a client sent for a boat.
     pub boat: Option<crate::vehicle::BoatState>,
     /// Scoreboard tags (`/tag`), which entity selectors match with `tag=`.
-    pub tags: BTreeSet<String>,
+    pub tags: crate::Tags,
     /// Saved fields of the vanilla layout that nothing here simulates. They are kept so that a
     /// save, `/data` and `/summon` lose nothing; empty for most entities.
     pub extra: ferrite_nbt::Compound,
@@ -236,7 +236,7 @@ impl EntityData {
             burning: 0,
             stuck: Vec3::ZERO,
             boat: None,
-            tags: BTreeSet::new(),
+            tags: crate::Tags::default(),
             extra: ferrite_nbt::Compound::new(),
             cell: Cell::new(0, 0, 0),
             home: (0, 0),
