@@ -1,6 +1,7 @@
 //! Default components per item, compiled by `build.rs` from the vanilla 26.3 item report.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use ferrite_nbt::Tag;
 
@@ -57,10 +58,45 @@ pub fn item_defaults(id: u16) -> Option<&'static ItemDefaults> {
 /// Protocol id of an item name, with or without the `minecraft:` prefix.
 pub fn item_id(name: &str) -> Option<u16> {
     let wanted = name.strip_prefix("minecraft:").unwrap_or(name);
-    let index = ITEMS
-        .binary_search_by(|item| name_without_namespace(item).cmp(wanted))
-        .ok()?;
-    ITEMS.get(index).map(|item| item.id)
+    let mut at = name_place(wanted);
+    loop {
+        // At most half the places are taken, so an empty one ends the search.
+        let item = ITEMS.get(usize::from(ITEM_BY_NAME[at]))?;
+        if name_without_namespace(item) == wanted {
+            return Some(item.id);
+        }
+        at = (at + 1) % ITEM_BY_NAME.len();
+    }
+}
+
+/// Indices into [`ITEMS`] by [`name_place`], the next free place for names that share one.
+/// Containers look names up for each stack they read, where a binary search shows.
+static ITEM_BY_NAME: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    let mut places = vec![u16::MAX; NAME_PLACES];
+    assert!(ITEMS.len() * 2 <= NAME_PLACES);
+    for (index, item) in ITEMS.iter().enumerate() {
+        let mut at = name_place(name_without_namespace(item));
+        while places[at] != u16::MAX {
+            at = (at + 1) % NAME_PLACES;
+        }
+        places[at] = index as u16;
+    }
+    places
+});
+const NAME_PLACES: usize = 8192;
+
+fn name_place(name: &str) -> usize {
+    let mut hash = name.len() as u64;
+    let mut add =
+        |word: u64| hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (words, rest) = name.as_bytes().as_chunks();
+    for word in words {
+        add(u64::from_le_bytes(*word));
+    }
+    add(rest
+        .iter()
+        .fold(0, |word, &byte| word << 8 | u64::from(byte)));
+    (hash >> 32) as usize % NAME_PLACES
 }
 
 /// The defaults of an item name, with or without the `minecraft:` prefix.

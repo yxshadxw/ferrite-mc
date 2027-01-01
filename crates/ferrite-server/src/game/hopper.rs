@@ -87,13 +87,9 @@ fn number(entity: Option<&BlockEntity>, key: &str) -> i32 {
 /// A hopper's items and cooldown from its block entity.
 pub fn load(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> HopperData {
     source
-        .with_block_entity(x, y, z, |entity| {
-            let mut items = block_container::load_items(entity);
-            items.truncate(SIZE);
-            HopperData {
-                items,
-                cooldown: number(entity, "TransferCooldown"),
-            }
+        .with_block_entity(x, y, z, |entity| HopperData {
+            items: block_container::load_first_items(entity, SIZE),
+            cooldown: number(entity, "TransferCooldown"),
         })
         .unwrap_or_else(|| HopperData {
             items: vec![ItemStack::empty(); SIZE],

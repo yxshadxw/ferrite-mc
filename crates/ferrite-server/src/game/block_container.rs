@@ -228,7 +228,7 @@ pub fn store_command_slots(
 pub fn load_slots(source: &AnvilChunkSource, [x, y, z]: [i32; 3], size: usize) -> Vec<ItemStack> {
     // Decoded where it is stored: a copy of a full container is hundreds of allocations.
     let mut items = source
-        .with_block_entity(x, y, z, load_items)
+        .with_block_entity(x, y, z, |entity| load_first_items(entity, size.min(SIZE)))
         .unwrap_or_default();
     items.resize(size, ItemStack::empty());
     items
@@ -662,10 +662,21 @@ fn network_safe(stack: ItemStack) -> ItemStack {
 /// Vanilla `ContainerHelper.loadAllItems`: the `Items` list of a block entity, as a viewer can
 /// be sent it (components without a network form are left off).
 pub(super) fn load_items(entity: Option<&BlockEntity>) -> Vec<ItemStack> {
-    load_items_raw(entity)
-        .into_iter()
-        .map(network_safe)
-        .collect()
+    load_first_items(entity, SIZE)
+}
+
+/// The first `size` slots of [`load_items`].
+pub(super) fn load_first_items(entity: Option<&BlockEntity>, size: usize) -> Vec<ItemStack> {
+    let mut items = entity.map_or_else(
+        || vec![ItemStack::empty(); size],
+        |entity| items_of(&entity.data, size),
+    );
+    for stack in &mut items {
+        if !stack.components.is_empty() {
+            *stack = network_safe(std::mem::replace(stack, ItemStack::empty()));
+        }
+    }
+    items
 }
 
 /// The stored items exactly as saved, including components with no network form.
