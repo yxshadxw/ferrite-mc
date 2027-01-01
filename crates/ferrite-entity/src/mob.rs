@@ -1817,7 +1817,7 @@ pub fn new_mob_with_difficulty(
         // `ZombieVillager.initializeZombieVillagerData`
         let professions = crate::villager::Profession::ALL;
         state.profession = professions[rng.next_int(professions.len() as i32) as usize];
-        data.villager = Some(state);
+        data.villager = Some(Box::new(state));
     }
     if kind == MobKind::Sheep
         && let Some(mob) = data.mob.as_mut()
@@ -1907,7 +1907,7 @@ pub fn new_mob_with_difficulty(
             crate::villager::VillagerType::Plains,
             [pos.x, pos.y, pos.z],
         );
-        data.villager = Some(state);
+        data.villager = Some(Box::new(state));
         data.piglin_inventory = Some(crate::piglin::PiglinInventory::new());
     }
     if kind == MobKind::WanderingTrader {
@@ -1916,7 +1916,7 @@ pub fn new_mob_with_difficulty(
             [pos.x, pos.y, pos.z],
         );
         state.draft_trader_offers(data.uuid);
-        data.villager = Some(state);
+        data.villager = Some(Box::new(state));
     }
     if kind == MobKind::Piglin {
         data.piglin_inventory = Some(crate::piglin::PiglinInventory::new());

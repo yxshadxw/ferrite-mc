@@ -19741,11 +19741,7 @@ impl Region {
         if held.is_empty() || held == "minecraft:air" {
             return false;
         }
-        if data
-            .allay
-            .as_ref()
-            .is_some_and(ferrite_entity::allay::AllayState::has_errand)
-        {
+        if data.allay.as_ref().is_some_and(|allay| allay.has_errand()) {
             return false;
         }
         let Some(p) = self.players.get(&uuid) else {
@@ -19758,7 +19754,7 @@ impl Region {
         stack.count = 1;
         let given = ferrite_entity::allay::AllayState::given(&stack);
         if let Some(data) = self.entities.data_mut(key) {
-            data.allay = Some(given);
+            data.allay = Some(Box::new(given));
             if let Some(state) = data.mob.as_mut() {
                 state.owner = Some(uuid);
             }

@@ -139,7 +139,9 @@ impl EquipmentSlot {
 /// split/merge and persisted as NBT.
 #[derive(Debug, Clone)]
 pub struct Equipment {
-    slots: [Option<ItemStack>; SLOT_COUNT],
+    /// The stacks, kept apart because most entities wear nothing and every one is published each
+    /// tick. `None` while nothing was ever worn.
+    slots: Option<Box<[Option<ItemStack>; SLOT_COUNT]>>,
     drop_chances: [f32; SLOT_COUNT],
     dirty: u8,
     revision: u64,
@@ -148,7 +150,7 @@ pub struct Equipment {
 impl Default for Equipment {
     fn default() -> Self {
         Self {
-            slots: std::array::from_fn(|_| None),
+            slots: None,
             drop_chances: [DEFAULT_DROP_CHANCE; SLOT_COUNT],
             dirty: 0,
             revision: 0,
@@ -158,7 +160,10 @@ impl Default for Equipment {
 
 impl PartialEq for Equipment {
     fn eq(&self, other: &Self) -> bool {
-        self.slots == other.slots && self.drop_chances == other.drop_chances
+        EquipmentSlot::ALL
+            .into_iter()
+            .all(|slot| self.get(slot) == other.get(slot))
+            && self.drop_chances == other.drop_chances
     }
 }
 
@@ -170,7 +175,7 @@ impl Equipment {
 
     /// Returns the item in `slot`, or `None` when empty.
     pub fn get(&self, slot: EquipmentSlot) -> Option<&ItemStack> {
-        self.slots[slot.as_index()].as_ref()
+        self.slots.as_ref()?[slot.as_index()].as_ref()
     }
 
     /// Monotonically incremented whenever an equipment slot changes.
@@ -183,16 +188,25 @@ impl Equipment {
     pub fn set(&mut self, slot: EquipmentSlot, item: Option<ItemStack>) -> Option<ItemStack> {
         let normalized = item.filter(|stack| !stack.is_empty());
         let idx = slot.as_index();
-        if self.slots[idx] != normalized {
+        if self.get(slot) != normalized.as_ref() {
             self.dirty |= 1 << idx;
             self.revision = self.revision.wrapping_add(1);
         }
-        std::mem::replace(&mut self.slots[idx], normalized)
+        if self.slots.is_none() && normalized.is_none() {
+            return None;
+        }
+        let slots = self.slots.get_or_insert_default();
+        std::mem::replace(&mut slots[idx], normalized)
     }
 
     /// Clears every slot.
     pub fn clear(&mut self) {
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
+        for (idx, slot) in self
+            .slots
+            .iter_mut()
+            .flat_map(|slots| slots.iter_mut())
+            .enumerate()
+        {
             if slot.is_some() {
                 self.dirty |= 1 << idx;
                 self.revision = self.revision.wrapping_add(1);
@@ -226,7 +240,7 @@ impl Equipment {
             if (mask & (1 << idx)) != 0 {
                 out.push((
                     slot.as_wire_slot(),
-                    self.slots[idx].clone().unwrap_or_default(),
+                    self.get(slot).cloned().unwrap_or_default(),
                 ));
             }
         }
@@ -235,7 +249,7 @@ impl Equipment {
 
     /// Whether all eight slots are empty.
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        (self.slots.as_ref()).is_none_or(|slots| slots.iter().all(Option::is_none))
     }
 
     /// Iterates over occupied `(slot, item)` pairs in wire order.

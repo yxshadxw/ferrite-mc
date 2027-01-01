@@ -259,7 +259,7 @@ pub fn new_minecart(name: &str, pos: Vec3) -> Option<EntityRecord> {
         f64::from(props.height),
     );
     apply_metadata(&mut data);
-    data.minecart = Some(MinecartState::default());
+    data.minecart = Some(Box::default());
     Some(EntityRecord {
         pos,
         vel: Vec3::ZERO,

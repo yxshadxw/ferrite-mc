@@ -749,12 +749,12 @@ pub fn sync_metadata(metadata: &mut crate::Metadata, state: &VillagerState) {
 
 /// The villager state of an entity, if it is a villager.
 pub fn state(store: &EntityStore, key: EntityKey) -> Option<&VillagerState> {
-    store.data(key)?.villager.as_ref()
+    store.data(key)?.villager.as_deref()
 }
 
 /// Mutable villager state of an entity.
 pub fn state_mut(store: &mut EntityStore, key: EntityKey) -> Option<&mut VillagerState> {
-    store.data_mut(key)?.villager.as_mut()
+    store.data_mut(key)?.villager.as_deref_mut()
 }
 
 /// The offers of a villager entity.
@@ -2841,7 +2841,10 @@ mod tests {
             let x = (i % 20) as f64 * 2.0;
             let z = (i / 20) as f64 * 2.0;
             let mut rec = crate::mob::new_mob(MobKind::Villager, Vec3::new(x, 64.0, z), &mut rng);
-            rec.data.villager = Some(VillagerState::new(VillagerType::Plains, [x, 64.0, z]));
+            rec.data.villager = Some(Box::new(VillagerState::new(
+                VillagerType::Plains,
+                [x, 64.0, z],
+            )));
             keys.push(store.insert(rec));
         }
         let flat = Flat::with("composter", [0, 64, 0]);
@@ -2895,7 +2898,7 @@ mod tests {
         let before_gossip = st.gossips.get(player, GossipType::MinorNegative);
         assert!(before_gossip > 0);
         st.bed = Some([0, 64, 0]);
-        rec.data.villager = Some(st);
+        rec.data.villager = Some(Box::new(st));
         let key = store.insert(rec);
         let bed = Flat::with("red_bed", [0, 64, 0]);
         // Nighttime at claimed bed -> Pose::Sleeping (2)

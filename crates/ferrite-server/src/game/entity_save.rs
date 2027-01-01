@@ -1346,7 +1346,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
     if ferrite_entity::vehicle::is_vehicle_name(props.key) {
         ferrite_entity::vehicle::apply_metadata(&mut data);
         if ferrite_entity::vehicle::is_minecart_name(props.key) {
-            data.minecart = Some(ferrite_entity::vehicle::MinecartState::default());
+            data.minecart = Some(Box::default());
         } else {
             data.boat = Some(ferrite_entity::vehicle::BoatState::default());
         }
@@ -1905,7 +1905,9 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         }
         if kind == MobKind::Allay {
             data.allay = match c.get("Allay") {
-                Some(Tag::Compound(tag)) => Some(ferrite_entity::allay::AllayState::from_nbt(tag)),
+                Some(Tag::Compound(tag)) => {
+                    Some(Box::new(ferrite_entity::allay::AllayState::from_nbt(tag)))
+                }
                 _ => None,
             };
         }
@@ -1936,14 +1938,15 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         .as_ref()
         .is_some_and(|mob| mob.kind == MobKind::ZombieVillager)
     {
-        data.villager = Some(villager_from_nbt(c, data.uuid, pos).unwrap_or_else(|| {
+        let state = villager_from_nbt(c, data.uuid, pos).unwrap_or_else(|| {
             use ferrite_entity::villager::{Profession, VillagerState};
             // `ZombieVillager.initializeZombieVillagerData`: any profession.
             let mut state = VillagerState::new(Default::default(), [pos.x, pos.y, pos.z]);
             let pick = data.uuid.as_u128() % Profession::ALL.len() as u128;
             state.profession = Profession::ALL[pick as usize];
             state
-        }));
+        });
+        data.villager = Some(Box::new(state));
     }
     if let Some(kind @ (MobKind::Villager | MobKind::WanderingTrader)) =
         data.mob.as_ref().map(|mob| mob.kind)
@@ -1965,7 +1968,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         } else {
             ferrite_entity::villager::define_abstract_metadata(&mut data.metadata);
         }
-        data.villager = Some(state);
+        data.villager = Some(Box::new(state));
     }
 
     if data.mob.is_some() {

@@ -107,7 +107,7 @@ pub struct EntityData {
     /// Experience-orb state, for `minecraft:experience_orb`.
     pub orb: Option<OrbState>,
     /// Trade and profession state, for `minecraft:villager`.
-    pub villager: Option<VillagerState>,
+    pub villager: Option<Box<VillagerState>>,
     /// Fishing bobber state, for `minecraft:fishing_bobber`. Vanilla never saves bobbers.
     pub bobber: Option<crate::bobber::BobberState>,
     /// The `data` field of the spawn packet; a bobber sends its owner's network id.
@@ -140,11 +140,11 @@ pub struct EntityData {
     pub piglin_inventory: Option<crate::piglin::PiglinInventory>,
     /// Delivery state for `minecraft:allay`: the item it was given, its cargo and the pickup
     /// cooldown.
-    pub allay: Option<crate::allay::AllayState>,
+    pub allay: Option<Box<crate::allay::AllayState>>,
     /// Stacks a sulfur cube absorbed (`SulfurCube` contents), dropped when it dies.
     pub absorbed: Vec<ferrite_item::ItemStack>,
     /// Functional minecart state: furnace fuel/push, spawner NBT and command block NBT.
-    pub minecart: Option<crate::vehicle::MinecartState>,
+    pub minecart: Option<Box<crate::vehicle::MinecartState>>,
     /// `Entity.remainingFireTicks` of a vehicle; mobs keep theirs in their own state.
     pub burning: i32,
     /// `Entity.stuckSpeedMultiplier`: how much of its next step a web leaves it.
