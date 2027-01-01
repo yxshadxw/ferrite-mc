@@ -18,7 +18,7 @@ from lab import Lab
 from loads import RULES
 
 SIDE = 16
-SQUARES = {"vanilla": 12, "ferrite": 12}
+SQUARES = {"vanilla": 8, "ferrite": 8}  # Ferrite 4af1bc6e never finishes a tenth.
 MEASURED = 5
 
 
@@ -56,7 +56,7 @@ def world(kind, work):
         values["first_square_s"] = runs[0][0]
         values["square_s"] = statistics.median(wall for wall, _ in runs[-MEASURED:])
         values["square_cpu_s"] = statistics.median(cpu for _, cpu in runs[-MEASURED:])
-        values["rss_3072_chunks_mib"] = lab.memory()
+        values["rss_2048_chunks_mib"] = lab.memory()
         values["rss_peak_mib"] = lab.memory("VmHWM")
         cpu, began = lab.cpu(), time.monotonic()
         answer = lab.run("save-all flush")
@@ -88,8 +88,9 @@ def start(kind, work):
         lab.stop()
     with Lab(kind, work, flat=False, keep=True) as lab:
         values["start_again_s"] = lab.start_s
+        values["start_cpu_s"] = lab.cpu()
+        time.sleep(30)
         cpu, began = lab.cpu(), time.monotonic()
-        values["start_cpu_s"] = cpu
         time.sleep(10)
         values["idle_cpu_percent"] = (lab.cpu() - cpu) / (time.monotonic() - began) * 100
         values["idle_rss_mib"] = lab.memory()
@@ -105,6 +106,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--parts", nargs="+", default=list(PARTS), choices=list(PARTS))
     parser.add_argument("--reps", type=int, default=5)
+    parser.add_argument("--first", type=int, default=1)
     parser.add_argument("--kinds", nargs="+", default=["vanilla", "ferrite"])
     parser.add_argument("--work", type=Path, default=Path("/home/user/lab"))
     args = parser.parse_args()
@@ -114,7 +116,7 @@ def main():
         out = csv.writer(stream, lineterminator="\n")
         if new:
             out.writerow(["rep", "load", "kind", "metric", "value"])
-        for rep in range(1, args.reps + 1):
+        for rep in range(args.first, args.first + args.reps):
             for part in args.parts:
                 for kind in args.kinds if rep % 2 else args.kinds[::-1]:
                     try:

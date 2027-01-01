@@ -15,7 +15,10 @@ from pathlib import Path
 
 from lab import Lab
 
-WARM = {"vanilla": 30, "ferrite": 5}
+# Ticks that warm up and ticks of each of the five measured stretches: the same for both servers,
+# so that the animals have wandered equally far.
+TICKS = {"idle": (30000, 6000), "items": (1500, 300), "mobs": (2000, 300), "night_paths": (5000, 800),
+         "hoppers": (8000, 1500), "redstone": (3000, 500)}
 
 
 def grid(width, depth):
@@ -25,6 +28,8 @@ def grid(width, depth):
 def scene(load):
     yield "fill -24 64 -24 87 64 87 minecraft:stone"
     yield "fill 30 71 30 34 71 34 minecraft:glass"
+    for wall in ("-24 65 -24 87 67 -24", "-24 65 87 87 67 87", "-24 65 -24 -24 67 87", "87 65 -24 87 67 87"):
+        yield f"fill {wall} minecraft:barrier"
     match load:
         case "items":
             for x, z in grid(64, 64):
@@ -128,8 +133,9 @@ def steady(kind, load, work):
         time.sleep(3)
         proof = evidence(lab, load)
         lab.run("tick rate 10000")
-        lab.window(WARM[kind])
-        flat = [lab.window(3) for _ in range(5)]
+        warm, stretch = TICKS[load]
+        lab.stretch(warm)
+        flat = [lab.stretch(stretch) for _ in range(5)]
         lab.run("tick rate 20")
         # The official server first makes up for ticks it thinks it owes.
         for _ in range(60):

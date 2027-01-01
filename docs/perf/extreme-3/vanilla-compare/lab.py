@@ -69,13 +69,20 @@ class Lab:
         try:
             ready(self.port, self.process)
             self.start_s = time.monotonic() - began
+            self.used = time.monotonic()
+            self.rcon_port = rcon
             self.rcon = Rcon(rcon, "lab")
         except BaseException:
             self.close()
             raise
 
     def run(self, command):
-        return self.rcon.run(command)
+        if time.monotonic() - self.used > 10:  # Ferrite closes an RCON connection that stays quiet.
+            self.rcon.socket.close()
+            self.rcon = Rcon(self.rcon_port, "lab")
+        answer = self.rcon.run(command)
+        self.used = time.monotonic()
+        return answer
 
     def join(self, name="Watcher", view=10):
         player = subprocess.Popen([DRAIN, str(self.port), name, str(view)], stdout=subprocess.PIPE, text=True)
@@ -121,6 +128,19 @@ class Lab:
         time.sleep(seconds)
         last, wall = self.age(), time.monotonic() - began
         return last - age, wall, self.cpu() - cpu
+
+    def stretch(self, ticks):
+        """Like `window`, for at least so many ticks."""
+        done = wall = spent = 0
+        while done < ticks:
+            self.rewind()
+            time.sleep(0.02)
+            cpu, age, began = self.cpu(), self.age(), time.monotonic()
+            goal = age + min(ticks - done, 30000)
+            while (now := self.age()) < goal:
+                time.sleep(0.005)
+            done, wall, spent = done + now - age, wall + time.monotonic() - began, spent + self.cpu() - cpu
+        return done, wall, spent
 
     def stop(self):
         """Stops in order; the seconds until the process is gone."""
