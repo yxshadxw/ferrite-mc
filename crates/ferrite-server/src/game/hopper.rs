@@ -18,7 +18,7 @@ use ferrite_nbt::{Compound, Tag};
 use ferrite_world::BlockEntity;
 
 use super::anvil::{AnvilChunkSource, HopperMoves};
-use super::block_container;
+use super::block_container::{self, AddedOne};
 use super::plugin_blocks::{BlockGuard, Holder};
 use ferrite_region::ChunkPos;
 
@@ -687,7 +687,36 @@ fn push_towards(
         let disabled = super::dispenser::load(source, target).disabled;
         allowed = allowed.with_disabled_mask(disabled);
     }
-    let mut halves: Vec<_> = parts(source, target, name)
+    let parts = parts(source, target, name);
+    // Slots that take anything, and nobody to ask: the item can go in where the others are stored.
+    if let [part] = parts[..]
+        && !mover.moves()
+        && size <= 27
+        && matches!(
+            name.strip_prefix("minecraft:").unwrap_or(name),
+            "hopper" | "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper"
+        )
+    {
+        let mut unsure = false;
+        for stack in items.iter_mut().filter(|stack| !stack.is_empty()) {
+            match block_container::add_one(source, part, size, &stack.copy_with_count(1)) {
+                AddedOne::Yes { alone } => {
+                    shrink(stack);
+                    mover.alone = Some(alone);
+                    return Some(part);
+                }
+                AddedOne::No => {}
+                AddedOne::Unsure => {
+                    unsure = true;
+                    break;
+                }
+            }
+        }
+        if !unsure {
+            return None;
+        }
+    }
+    let mut halves: Vec<_> = parts
         .into_iter()
         .map(|part| (part, block_container::load_slots(source, part, size)))
         .collect();
@@ -1436,6 +1465,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What [`push_towards`] changes in the stored list is what it changed when it decoded all of it.
+    #[tokio::test]
+    async fn an_item_added_in_place_goes_where_the_decoded_stacks_say() {
+        let source = loaded().await;
+        let (here, there) = ([3, 65, 3], [5, 65, 3]);
+        let list_at = |pos: [i32; 3]| {
+            (source.block_entity(pos[0], pos[1], pos[2])).and_then(|e| e.data.get("Items").cloned())
+        };
+        let mut rng = Rng::new(91);
+        let mut seen = [0; 4];
+        for _ in 0..4000 {
+            let (name, size) = [("hopper", 5), ("dropper", 9)][rng.next_int(2) as usize];
+            let mut list = Vec::new();
+            for slot in 0..size as i8 {
+                if rng.next_int(5) == 0 {
+                    continue;
+                }
+                let mut entry = Compound::new();
+                let ids = [
+                    "minecraft:dirt",
+                    "minecraft:stone",
+                    "minecraft:dirt",
+                    "minecraft:oak_log",
+                ];
+                let id = match rng.next_int(40) {
+                    0 => "minecraft:air",
+                    1 => "minecraft:nothing_like_it",
+                    2 => "dirt",
+                    other => ids[other as usize % 4],
+                };
+                let count = [64, 64, 64, 64, 63, 1, 0][rng.next_int(61) as usize / 10];
+                let slot = if rng.next_int(60) == 0 { 0 } else { slot };
+                entry.insert("Slot".into(), Tag::Byte(slot));
+                entry.insert("id".into(), Tag::String(id.into()));
+                entry.insert("count".into(), Tag::Int(count));
+                if rng.next_int(60) == 0 {
+                    let mut components = Compound::new();
+                    components.insert("minecraft:repair_cost".into(), Tag::Int(3));
+                    entry.insert("components".into(), Tag::Compound(components));
+                }
+                list.push(entry);
+            }
+            for pos in [here, there] {
+                let type_id = 1;
+                let mut data = Compound::new();
+                data.insert("id".into(), Tag::String(format!("minecraft:{name}").into()));
+                let list = ferrite_nbt::List::Compound(list.clone());
+                data.insert("Items".into(), Tag::List(list));
+                (source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
+                    *entity = Some(BlockEntity { type_id, data });
+                    (true, ())
+                }))
+                .unwrap();
+            }
+            let one = ItemStack::from_name("dirt").unwrap();
+            let before = list_at(there);
+            let added = block_container::add_one(&source, there, size, &one);
+            let mut stored = block_container::load_slots(&source, here, size);
+            let taken = insert_one(&mut stored, SlotRange::Range(size), name, &one);
+            if let Some((slot, was)) = &taken {
+                block_container::store_slot(&source, here, name, (*slot, was), &stored);
+            }
+            let alone = stored.iter().map(|stack| stack.count.max(0)).sum::<i32>() == 1;
+            match added {
+                AddedOne::Unsure => assert_eq!(list_at(there), before),
+                AddedOne::No => assert!(taken.is_none() && list_at(there) == before),
+                AddedOne::Yes { alone: said } => {
+                    assert!(taken.is_some() && said == alone, "{before:?}");
+                    assert_eq!(list_at(there), list_at(here), "{before:?}");
+                }
+            }
+            seen[match added {
+                AddedOne::Yes { alone: true } => 0,
+                AddedOne::Yes { .. } => 1,
+                AddedOne::No => 2,
+                AddedOne::Unsure => 3,
+            }] += 1;
+        }
+        assert!(seen.iter().skip(1).all(|&count| count > 20), "{seen:?}");
+        // An empty list: the item is alone.
+        block_container::store_slots(
+            &source,
+            there,
+            "minecraft:hopper",
+            &vec![ItemStack::empty(); 5],
+        );
+        let one = ItemStack::from_name("dirt").unwrap();
+        let added = block_container::add_one(&source, there, 5, &one);
+        assert_eq!(added, AddedOne::Yes { alone: true });
     }
 
     #[test]
