@@ -1955,7 +1955,9 @@ impl AnvilChunkSource {
     /// [`Self::update_block_entity`] for hoppers and the containers they fill, many times a
     /// second: the block entity is changed where it is, without a copy of its items.
     ///
-    /// `f` has to leave the block entity as it was when it reports no change.
+    /// `f` has to leave the block entity as it was when it reports no change, and may not turn it
+    /// into one of another kind: [`Self::block_entity_rev`] only tells of new and removed ones
+    /// here, so that regions need not list theirs again for each item that moves.
     pub(super) fn edit_block_entity<R>(
         &self,
         x: i32,
@@ -1975,6 +1977,7 @@ impl AnvilChunkSource {
         };
         // Moves the chunk, without a copy of what it holds, when a cache still points to it.
         let chunk = Arc::make_mut(&mut dirty.chunk);
+        let known = chunk.block_entities.len();
         let (changed, result) = if let Some(place) = chunk.block_entities.get_mut(&local) {
             let empty = ferrite_world::BlockEntity {
                 type_id: place.type_id,
@@ -1995,12 +1998,15 @@ impl AnvilChunkSource {
             }
             outcome
         };
+        let listed = chunk.block_entities.len() == known;
         if changed {
             dirty.frame = None;
             dirty.version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
             drop(shard);
-            self.block_entity_rev.fetch_add(1, Ordering::Release);
+            if !listed {
+                self.block_entity_rev.fetch_add(1, Ordering::Release);
+            }
         }
         Ok(result)
     }
@@ -5005,6 +5011,7 @@ mod tests {
         // An edit in place reaches the viewer as well, and can add, change and remove.
         for text in ["third", "fourth"] {
             let before = ready(&source, 0, 0, 0).await;
+            let rev = source.block_entity_rev();
             source
                 .edit_block_entity(pos[0], pos[1], pos[2], |slot| {
                     *slot = Some(sign_entity(pos, text));
@@ -5014,6 +5021,8 @@ mod tests {
             assert_ne!(&*before, &*ready(&source, 0, 0, 0).await, "{text}");
             let stored = source.block_entity(pos[0], pos[1], pos[2]);
             assert_eq!(stored, Some(sign_entity(pos, text)));
+            // Only the first one is new to those who keep lists.
+            assert_eq!(source.block_entity_rev() == rev, text == "fourth");
         }
         source
             .edit_block_entity(pos[0], pos[1], pos[2], |slot| (slot.take().is_some(), ()))
