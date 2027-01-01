@@ -98,6 +98,8 @@ pub struct ArrowState {
     /// Ticks in the ground (`AbstractArrow.inGroundTime`), counted up to 5.
     pub in_ground: u8,
     pub trident: TridentState,
+    /// `LargeFireball.explosionPower`; nothing else has it.
+    pub explosion_power: i8,
 }
 
 /// What `ThrownTrident` adds to an arrow.
@@ -373,6 +375,7 @@ pub fn new_arrow(
         pickup: Pickup::Disallowed,
         in_ground: 0,
         trident: TridentState::default(),
+        explosion_power: 1,
     });
     // Vanilla arrows do not randomise their start inside the block.
     EntityRecord {
@@ -724,6 +727,8 @@ pub struct Landing {
     pub block: Option<[i32; 3]>,
     /// The chicken variant of a brown or blue egg.
     pub egg_variant: Option<u8>,
+    /// [`ArrowState::explosion_power`].
+    pub explosion_power: i8,
 }
 
 /// Advances every snowball, egg and ender pearl one tick and reports where each one landed.
@@ -912,6 +917,7 @@ pub fn tick_thrown(
                 pos,
                 hit,
                 block,
+                explosion_power: state.explosion_power,
             });
             remove(store, key);
         };

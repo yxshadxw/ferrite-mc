@@ -22422,7 +22422,7 @@ impl Region {
                     allowed,
                 );
             }
-            // Vanilla large fireball: a power-1 explosion that sets fires.
+            // Vanilla large fireball: an explosion of its `ExplosionPower` that sets fires.
             if matches!(
                 landing.kind,
                 arrow::Kind::Fireball | arrow::Kind::WitherSkull
@@ -22458,9 +22458,14 @@ impl Region {
                 let owner = landing
                     .owner
                     .filter(|&id| mob::kind_of_uuid(&self.entities, id).is_none());
+                let power = if fire {
+                    f32::from(landing.explosion_power)
+                } else {
+                    1.0
+                };
                 self.queued_explosions.push((
                     [landing.pos.x, landing.pos.y, landing.pos.z],
-                    1.0,
+                    power,
                     fire,
                     true,
                     owner,
@@ -37539,6 +37544,41 @@ mod tests {
         assert!(ferrite_entity::tnt::primed(&region.entities).is_empty());
         let dropped = ground_stacks(&region);
         assert!((dropped.iter()).all(|stack| stack.name() != Some("minecraft:tnt")));
+    }
+
+    /// `LargeFireball`: `ExplosionPower` is read, saved and what it blows up with.
+    #[tokio::test]
+    async fn a_fireball_blows_up_with_its_explosion_power() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(8, 65, 8, stone).unwrap();
+        for (nbt, power) in [
+            ("{}", 1),
+            ("{ExplosionPower:4b}", 4),
+            ("{ExplosionPower:0b}", 0),
+        ] {
+            let mut nbt = match ferrite_nbt::snbt::parse(nbt).unwrap() {
+                ferrite_nbt::Tag::Compound(nbt) => nbt,
+                other => panic!("{other:?}"),
+            };
+            let id = ferrite_nbt::Tag::String("minecraft:fireball".into());
+            nbt.insert("id".into(), id);
+            let pos = ferrite_nbt::List::Double(vec![8.5, 67.0, 8.5]);
+            nbt.insert("Pos".into(), ferrite_nbt::Tag::List(pos));
+            let mut record = super::super::entity_save::entity_from_nbt(&nbt).unwrap();
+            record.vel = ferrite_math::Vec3::new(0.0, -1.0, 0.0);
+            let saved = super::super::entity_save::entity_to_nbt(&record).unwrap();
+            assert_eq!(saved["ExplosionPower"], ferrite_nbt::Tag::Byte(power));
+            let mut region = Region::default();
+            region.held_chunks.insert(ChunkPos(0, 0), 1);
+            region.entities.insert(record);
+            for _ in 0..5 {
+                region.tick_arrows(&ctx);
+            }
+            let blown: Vec<f32> = region.queued_explosions.iter().map(|e| e.1).collect();
+            assert_eq!(blown, [f32::from(power)]);
+        }
     }
 
     fn blast_context(source: &Arc<super::super::anvil::AnvilChunkSource>) -> TickContext {
