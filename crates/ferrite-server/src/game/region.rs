@@ -1332,8 +1332,15 @@ pub enum Signal {
     },
 }
 /// A queued explosion: center, power, fire, block damage, player credit,
-/// and the entity that blows up.
-type PendingExplosion = ([f64; 3], f32, bool, bool, Option<Uuid>, Option<Uuid>);
+/// and the entity that blows up with the one that threw it.
+type PendingExplosion = (
+    [f64; 3],
+    f32,
+    bool,
+    bool,
+    Option<Uuid>,
+    Option<(Uuid, Option<Uuid>)>,
+);
 
 /// What a region tick needs from the world loop.
 #[derive(Clone)]
@@ -2314,6 +2321,10 @@ pub struct Region {
     explosion_source: Option<Uuid>,
     /// The entity that blows up next, such as the primed TNT.
     exploding: Option<Uuid>,
+    /// Who threw [`Self::exploding`], mobs included.
+    thrower: Option<Uuid>,
+    /// TNT blocks that a blast lit since the entities began to tick: they start in the next tick.
+    lit_by_blasts: Vec<ferrite_entity::EntityKey>,
     /// The plugins that decide about blocks, while any does.
     natural: Option<super::plugin_blocks::BlockGuard>,
     /// Whom the mobs hunt as far as plugins know.
@@ -2554,6 +2565,8 @@ impl RegionData for Region {
             scratch_mob_positions: Vec::new(),
             scratch_holder_positions: Vec::new(),
             explosion_source: None,
+            thrower: None,
+            lit_by_blasts: Vec::new(),
             exploding: None,
             natural: None,
             plugin_targets: Default::default(),
@@ -22451,7 +22464,7 @@ impl Region {
                     fire,
                     true,
                     owner,
-                    Some(landing.uuid),
+                    Some((landing.uuid, landing.owner)),
                 ));
                 if landing.kind == arrow::Kind::WitherSkull {
                     for p in self.players.values_mut() {
@@ -27300,7 +27313,10 @@ impl Region {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
-        let primed = ferrite_entity::tnt::primed(&self.entities);
+        let mut primed = ferrite_entity::tnt::primed(&self.entities);
+        // An entity that comes while the others tick waits for the next tick.
+        let new = std::mem::take(&mut self.lit_by_blasts);
+        primed.retain(|key| !new.contains(key));
         if primed.is_empty() {
             return;
         }
@@ -27504,6 +27520,36 @@ impl Region {
         self.explode_by_decay(center, power, breaks, killer, decay, ctx);
     }
 
+    /// `Explosion.getIndirectSourceEntity`: the living thing behind a blast. A mob is its own, TNT
+    /// and projectiles have one, and beds, carts and end crystals have none.
+    fn blast_owner(&self, exploding: Option<Uuid>, lit_by: Option<Uuid>) -> Option<Uuid> {
+        if self.explosion_source.is_some() {
+            return self.explosion_source;
+        }
+        let id = exploding?;
+        let crystal = self.entities.keys().iter().any(|&key| {
+            (self.entities.data(key)).is_some_and(|data| {
+                data.uuid == id && data.kind == ferrite_entity::dragon::crystal_type()
+            })
+        });
+        lit_by.filter(|_| !crystal)
+    }
+
+    /// `TntBlock.wasExploded`: primed TNT with a short fuse, without the sound of one that is lit.
+    fn light_by_blast(&mut self, pos: [i32; 3], owner: Option<Uuid>) {
+        let feet = ferrite_math::Vec3::new(
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]),
+            f64::from(pos[2]) + 0.5,
+        );
+        let hop = ferrite_entity::tnt::hop(&mut self.rng);
+        let fuse = ferrite_entity::tnt::short_fuse(&mut self.rng);
+        let mut record = ferrite_entity::tnt::new_primed_tnt_owned(feet, fuse, owner);
+        record.vel = hop;
+        let key = self.entities.insert(record);
+        self.lit_by_blasts.push(key);
+    }
+
     fn explode_by_decay(
         &mut self,
         center: [f64; 3],
@@ -27514,6 +27560,7 @@ impl Region {
         ctx: &TickContext,
     ) {
         let exploding = self.exploding.take();
+        let thrower = self.thrower.take();
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
@@ -27791,6 +27838,14 @@ impl Region {
             .unwrap_or(true);
         let mut dropped: Vec<([i32; 3], ferrite_item::ItemStack)> = Vec::new();
         for (pos, state) in removed {
+            // `TntBlock.dropFromExplosion` is false; `TntBlock.wasExploded` lights it instead.
+            if ferrite_data::blocks::state(state).is_some_and(|(name, _)| name == "minecraft:tnt") {
+                if Self::tnt_explodes(ctx) {
+                    let owner = self.blast_owner(exploding, thrower.or(killer));
+                    self.light_by_blast(pos, owner);
+                }
+                continue;
+            }
             if !block_drops {
                 continue;
             }
@@ -29120,7 +29175,10 @@ impl Region {
         stage!("explosions");
         // Vanilla `BedBlock.explodeBed` runs the ordinary `Explosion` and leaves fire behind.
         for (center, power, fire, breaks, killer, exploding) in explosions {
-            self.exploding = exploding;
+            (self.exploding, self.thrower) = match exploding {
+                Some((id, thrower)) => (Some(id), thrower),
+                None => (None, None),
+            };
             self.explode_by(center, power, breaks, killer, ctx);
             if fire && let Some(source) = ctx.source.as_deref() {
                 let pos = [
@@ -29418,6 +29476,7 @@ impl Region {
             self.mirror_effects(ctx);
             self.tick_kinetic_weapons(ctx);
         }
+        self.lit_by_blasts.clear();
         if entities_run {
             self.tick_weather_lightning(ctx);
             self.tick_skeleton_traps();
@@ -37415,6 +37474,93 @@ mod tests {
         assert!(mob::state(&region.entities, cow).unwrap().health < mob::MobKind::Cow.max_health());
         region.explode([8.5, 66.5, 8.5], 4.0, true, &ctx);
         assert_ne!(source.block(8, 65, 9), Some(stone));
+    }
+
+    /// `TntBlock.wasExploded`: fuses, owners and the `tnt_explodes` rule were read from the
+    /// official server, see `tools/mechanics_oracle/tnt_blocks.py`.
+    #[tokio::test]
+    async fn a_blast_lights_the_tnt_blocks_it_reaches() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let tnt = u32::from(ferrite_data::blocks::default_state("tnt").unwrap());
+        let at = [[6, 66, 8], [10, 66, 8]];
+        let (player, mob, thrown) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        type Blast = (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+        // The mob that blows up, the thing that does, who threw it, the player behind it.
+        let blasts: [(Blast, Option<Uuid>); 5] = [
+            ((None, None, None, None), None),
+            ((Some(mob), Some(mob), None, None), Some(mob)),
+            ((None, Some(thrown), Some(mob), None), Some(mob)),
+            ((None, Some(thrown), None, Some(player)), Some(player)),
+            // A bed has a player behind it but is no entity.
+            ((None, None, None, Some(player)), None),
+        ];
+        for ((blowing, exploding, thrower, killer), owner) in blasts {
+            let mut region = Region::default();
+            region.held_chunks.insert(ChunkPos(0, 0), 1);
+            for [x, y, z] in at {
+                source.set_block(x, y, z, tnt).unwrap();
+            }
+            region.explosion_source = blowing;
+            region.exploding = exploding;
+            region.thrower = thrower;
+            region.explode_by([8.5, 66.5, 8.5], 4.0, true, killer, &ctx);
+            let dropped = ground_stacks(&region);
+            assert!((dropped.iter()).all(|stack| stack.name() != Some("minecraft:tnt")));
+            let lit = ferrite_entity::tnt::primed(&region.entities);
+            assert_eq!(lit.len(), 2);
+            for &key in &lit {
+                let data = region.entities.data(key).unwrap();
+                assert!((10..30).contains(&data.fuse.unwrap()));
+                assert_eq!(data.origin_owner, owner);
+            }
+            let fuses = |region: &Region| -> Vec<_> {
+                let fuse = |&key: &_| region.entities.data(key).unwrap().fuse;
+                lit.iter().map(fuse).collect()
+            };
+            let before = fuses(&region);
+            region.tick_tnt(&ctx);
+            assert_eq!(fuses(&region), before, "it starts in the next tick");
+            region.tick_tnt(&ctx);
+            assert_ne!(fuses(&region), before);
+            assert!(at.iter().all(|&[x, y, z]| source.block(x, y, z) == Some(0)));
+        }
+        // Without the rule the block is just gone.
+        ctx.rules
+            .lock()
+            .unwrap()
+            .set("tnt_explodes", "false")
+            .unwrap();
+        source.set_block(6, 66, 8, tnt).unwrap();
+        let mut region = Region::default();
+        region.held_chunks.insert(ChunkPos(0, 0), 1);
+        region.explode([8.5, 66.5, 8.5], 4.0, true, &ctx);
+        assert_eq!(source.block(6, 66, 8), Some(0));
+        assert!(ferrite_entity::tnt::primed(&region.entities).is_empty());
+        let dropped = ground_stacks(&region);
+        assert!((dropped.iter()).all(|stack| stack.name() != Some("minecraft:tnt")));
+    }
+
+    fn blast_context(source: &Arc<super::super::anvil::AnvilChunkSource>) -> TickContext {
+        TickContext {
+            signals: tokio::sync::mpsc::unbounded_channel().0,
+            tracking: Default::default(),
+            positions: Default::default(),
+            source: Some(source.clone()),
+            dimension: super::super::Dimension::Overworld,
+            dimensions: None,
+            world_id: crate::game::WorldId::Vanilla(super::super::Dimension::Overworld),
+            raining: false,
+            rules: Default::default(),
+            spawn: [0.0, 65.0, 0.0],
+            command_entities: Default::default(),
+            state: Default::default(),
+            trader_spawner: Default::default(),
+            patrol_spawner: Default::default(),
+            profiler: None,
+            tree: None,
+            hooks: None,
+        }
     }
 
     const SHULKER_BLOCKS: [&str; 17] = [
