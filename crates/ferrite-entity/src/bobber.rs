@@ -20,7 +20,7 @@ use crate::physics::{self, BlockGetter};
 use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::{EntityKey, allocate_id, random_uuid};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 use std::sync::OnceLock;
 use uuid::Uuid;
@@ -276,11 +276,7 @@ pub fn tick_with_weather(
     let Some(pos) = store.pos(key) else {
         return false;
     };
-    let bp = [
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    ];
+    let bp = [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()];
     let fluid_height = water_height(blocks, bp);
     let in_water = fluid_height > 0.0;
     let mut vel = store.vel(key).unwrap_or_default();

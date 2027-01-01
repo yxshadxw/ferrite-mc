@@ -4,7 +4,7 @@ use crate::game_event;
 use crate::store::{EntityStore, Flags};
 use crate::{EntityKey, rng::Rng};
 use ferrite_data::block_props::{self, FluidKind};
-use ferrite_math::{AABB, EPSILON, Vec3, collide_with_step};
+use ferrite_math::{AABB, EPSILON, FloorInt, Vec3, collide_with_step};
 
 /// Read access to block states. `None` means the chunk is not loaded; it collides like a full
 /// block, so entities never fall into unloaded terrain.
@@ -93,8 +93,8 @@ pub fn collision_boxes(blocks: &impl BlockGetter, area: AABB) -> Vec<AABB> {
 
 fn collision_boxes_into(blocks: &impl BlockGetter, area: AABB, out: &mut Vec<AABB>) {
     out.clear();
-    let lo = |v: f64| (v - EPSILON).floor() as i32;
-    let hi = |v: f64| (v + EPSILON).floor() as i32;
+    let lo = |v: f64| (v - EPSILON).floor_i32();
+    let hi = |v: f64| (v + EPSILON).floor_i32();
     for x in lo(area.min.x)..=hi(area.max.x) {
         for z in lo(area.min.z)..=hi(area.max.z) {
             for y in lo(area.min.y) - 1..=hi(area.max.y) {
@@ -134,8 +134,8 @@ fn collision_boxes_into(blocks: &impl BlockGetter, area: AABB, out: &mut Vec<AAB
 /// Whether `area` overlaps no block collision box (vanilla `noCollision`), without heap
 /// allocation — exits on the first intersecting collision box.
 pub fn no_collision(blocks: &impl BlockGetter, area: AABB) -> bool {
-    let lo = |v: f64| (v - EPSILON).floor() as i32;
-    let hi = |v: f64| (v + EPSILON).floor() as i32;
+    let lo = |v: f64| (v - EPSILON).floor_i32();
+    let hi = |v: f64| (v + EPSILON).floor_i32();
     for x in lo(area.min.x)..=hi(area.max.x) {
         for z in lo(area.min.z)..=hi(area.max.z) {
             for y in lo(area.min.y) - 1..=hi(area.max.y) {
@@ -175,7 +175,7 @@ fn mth_equal(a: f64, b: f64) -> bool {
 }
 
 fn block_pos(v: Vec3) -> (i32, i32, i32) {
-    (v.x.floor() as i32, v.y.floor() as i32, v.z.floor() as i32)
+    (v.x.floor_i32(), v.y.floor_i32(), v.z.floor_i32())
 }
 
 /// How far below its feet the block lies that affects how an entity moves.
@@ -304,7 +304,7 @@ pub fn fluid_heights(blocks: &impl BlockGetter, bounds: AABB) -> (f64, f64) {
     // `Entity.getFluidInteractionBox`: touching a side is not being inside.
     let area = bounds.deflate_all(0.001);
     let (x0, y0, z0) = block_pos(area.min);
-    let hi = |v: f64| v.ceil() as i32 - 1;
+    let hi = |v: f64| v.ceil_i32() - 1;
     let (x1, y1, z1) = (hi(area.max.x), hi(area.max.y), hi(area.max.z));
     for x in x0..=x1 {
         for z in z0..=z1 {
@@ -500,7 +500,7 @@ fn mean_current(blocks: &impl BlockGetter, bounds: AABB, lava: bool) -> Vec3 {
     let mut depth = 0.0_f64;
     let mut sum = Vec3::ZERO;
     let (x0, y0, z0) = block_pos(area.min);
-    let hi = |v: f64| v.ceil() as i32 - 1;
+    let hi = |v: f64| v.ceil_i32() - 1;
     let (x1, y1, z1) = (hi(area.max.x), hi(area.max.y), hi(area.max.z));
     for x in x0..=x1 {
         for y in y0..=y1 {

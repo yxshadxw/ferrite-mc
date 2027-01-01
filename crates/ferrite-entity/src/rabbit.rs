@@ -10,7 +10,7 @@ use crate::EntityKey;
 use crate::ai::Target;
 use crate::mob::{self, MobKind};
 use crate::store::EntityStore;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// `Rabbit.JUMP_DELAY_TICKS` (10) and `PANIC_JUMP_DELAY_TICKS` (3).
 pub const JUMP_DELAY_TICKS: u16 = 10;
@@ -36,9 +36,9 @@ pub fn find_carrot_crop(
     blocks: &impl crate::physics::BlockGetter,
     start: Vec3,
 ) -> Option<([i32; 3], u8)> {
-    let bx = start.x.floor() as i32;
-    let by = start.y.floor() as i32;
-    let bz = start.z.floor() as i32;
+    let bx = start.x.floor_i32();
+    let by = start.y.floor_i32();
+    let bz = start.z.floor_i32();
     for dx in -1..=1 {
         for dy in -1..=1 {
             for dz in -1..=1 {

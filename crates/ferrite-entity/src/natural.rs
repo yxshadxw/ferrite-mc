@@ -15,7 +15,7 @@ use crate::physics;
 use crate::rng::Rng;
 use crate::spawn::{SpawnEntry, SpawnEnv};
 use crate::store::{EntityRecord, EntityStore, Flags};
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 
 /// Vanilla `MobCategory` (the spawning ones; `misc` never spawns naturally).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -230,8 +230,8 @@ impl SpawnState {
             };
             let ci = category.index();
             global[ci] += 1;
-            let cx = (pos.x.floor() as i32) >> 4;
-            let cz = (pos.z.floor() as i32) >> 4;
+            let cx = (pos.x.floor_i32()) >> 4;
+            let cz = (pos.z.floor_i32()) >> 4;
             by_chunk.entry((cx, cz)).or_insert([0; 7])[ci] += 1;
         }
         (
@@ -475,11 +475,7 @@ impl SpawnState {
                 continue;
             }
             let Some(pos) = store.pos(key) else { continue };
-            let at = [
-                pos.x.floor() as i32,
-                pos.y.floor() as i32,
-                pos.z.floor() as i32,
-            ];
+            let at = [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()];
             if let Some(cost) = env.spawn_cost(kind, at[0], at[1], at[2]) {
                 charges.push((at, cost.charge));
             }
@@ -1101,7 +1097,7 @@ fn box_free_at(env: &impl SpawnEnv, kind: MobKind, cx: f64, y: i32, cz: f64) -> 
 
 /// Whether the mob's box touches a liquid (`Level.containsAnyLiquid`).
 fn box_in_liquid(env: &impl SpawnEnv, kind: MobKind, x: i32, y: i32, z: i32) -> bool {
-    let height = kind.props().height.ceil() as i32;
+    let height = kind.props().height.ceil_i32();
     (y..y + height.max(1)).any(|by| get(env, x, by, z).is_some_and(|s| fluid_of(s) != Fluid::None))
 }
 
@@ -1191,8 +1187,8 @@ impl PlayerCells {
         let first = players[0];
         let mut all_same = true;
         for p in players {
-            let cx = (p.x.floor() as i32) >> 4;
-            let cz = (p.z.floor() as i32) >> 4;
+            let cx = (p.x.floor_i32()) >> 4;
+            let cz = (p.z.floor_i32()) >> 4;
             min_cx = min_cx.min(cx);
             max_cx = max_cx.max(cx);
             min_cz = min_cz.min(cz);
@@ -1218,8 +1214,8 @@ impl PlayerCells {
         // representative per distinct position so stacked players do not multiply every scan.
         // When every player shares one position, link the first and skip the position map.
         if all_same {
-            let cx = (first.x.floor() as i32) >> 4;
-            let cz = (first.z.floor() as i32) >> 4;
+            let cx = (first.x.floor_i32()) >> 4;
+            let cz = (first.z.floor_i32()) >> 4;
             let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
             head[cell] = 0;
         } else {
@@ -1229,8 +1225,8 @@ impl PlayerCells {
                 if *unique.entry(key).or_insert(i) != i {
                     continue;
                 }
-                let cx = (p.x.floor() as i32) >> 4;
-                let cz = (p.z.floor() as i32) >> 4;
+                let cx = (p.x.floor_i32()) >> 4;
+                let cz = (p.z.floor_i32()) >> 4;
                 let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
                 next[i] = head[cell];
                 head[cell] = i as u32;
@@ -1271,8 +1267,8 @@ impl PlayerCells {
         if dx * dx + dy * dy + dz * dz > limit {
             return false;
         }
-        let cx = (x.floor() as i32) >> 4;
-        let cz = (z.floor() as i32) >> 4;
+        let cx = (x.floor_i32()) >> 4;
+        let cz = (z.floor_i32()) >> 4;
         let min_gx = (cx - radius_chunks - self.min_cx).max(0);
         let max_gx = (cx + radius_chunks - self.min_cx).min(self.w - 1);
         let min_gz = (cz - radius_chunks - self.min_cz).max(0);
@@ -1389,7 +1385,7 @@ impl<E: SpawnEnv> Cycle<'_, E> {
         let limit = despawn * despawn;
         let players = self.params.players;
         if let Some(cells) = &self.player_cells {
-            let radius_chunks = (despawn / 16.0).ceil() as i32;
+            let radius_chunks = (despawn / 16.0).ceil_i32();
             return cells.any_within(players, x, y, z, limit, radius_chunks);
         }
         players.iter().any(|p| {
@@ -1427,7 +1423,7 @@ impl<E: SpawnEnv> Cycle<'_, E> {
         let mut count = 0;
         for _ in 0..3 {
             let (mut x, mut z) = (sx, sz);
-            let mut max = (rng.next_f32() * 4.0).ceil() as i32;
+            let mut max = (rng.next_f32() * 4.0).ceil_i32();
             let mut chosen: Option<SpawnEntry> = None;
             let mut group_size = 0;
             let mut school_leader: Option<uuid::Uuid> = None;
@@ -1623,7 +1619,7 @@ pub fn chunk_generation_spawns(
                         f64::from(x).clamp(f64::from(min_x) + width, f64::from(min_x + 16) - width);
                     let dz =
                         f64::from(z).clamp(f64::from(min_z) + width, f64::from(min_z + 16) - width);
-                    let (bx, bz) = (dx.floor() as i32, dz.floor() as i32);
+                    let (bx, bz) = (dx.floor_i32(), dz.floor_i32());
                     if !box_free_at(env, kind, dx, top, dz)
                         || !spawn_rules(env, kind, &params, [bx, top, bz], rng)
                     {

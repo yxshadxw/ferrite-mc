@@ -18,7 +18,7 @@
 use crate::mob::{self, MobKind};
 use crate::physics::{self, BlockGetter};
 use crate::{EntityKey, EntityStore, Metadata, Rng};
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 use uuid::Uuid;
 
@@ -162,11 +162,7 @@ fn reaches_block(blocks: &impl BlockGetter, from: Vec3, target: [i32; 3]) -> boo
     let steps = (delta.length() / BLOCK_STEP).ceil().max(1.0) as u32;
     for step in 1..=steps {
         let at = start + delta * (f64::from(step) / f64::from(steps));
-        let cell = [
-            at.x.floor() as i32,
-            at.y.floor() as i32,
-            at.z.floor() as i32,
-        ];
+        let cell = [at.x.floor_i32(), at.y.floor_i32(), at.z.floor_i32()];
         if cell == target {
             return true;
         }
@@ -199,9 +195,9 @@ pub fn take_block(
     }
     let pos = store.pos(key)?;
     let target = [
-        (pos.x - 2.0 + rng.next_f64() * 4.0).floor() as i32,
-        (pos.y + rng.next_f64() * 3.0).floor() as i32,
-        (pos.z - 2.0 + rng.next_f64() * 4.0).floor() as i32,
+        (pos.x - 2.0 + rng.next_f64() * 4.0).floor_i32(),
+        (pos.y + rng.next_f64() * 3.0).floor_i32(),
+        (pos.z - 2.0 + rng.next_f64() * 4.0).floor_i32(),
     ];
     let block = blocks.block_state(target[0], target[1], target[2])?;
     if !holdable(block) || !reaches_block(blocks, pos, target) {
@@ -233,9 +229,9 @@ pub fn leave_block(
     }
     let pos = store.pos(key)?;
     let target = [
-        (pos.x - 1.0 + rng.next_f64() * 2.0).floor() as i32,
-        (pos.y + rng.next_f64() * 2.0).floor() as i32,
-        (pos.z - 1.0 + rng.next_f64() * 2.0).floor() as i32,
+        (pos.x - 1.0 + rng.next_f64() * 2.0).floor_i32(),
+        (pos.y + rng.next_f64() * 2.0).floor_i32(),
+        (pos.z - 1.0 + rng.next_f64() * 2.0).floor_i32(),
     ];
     let current = blocks.block_state(target[0], target[1], target[2])?;
     if !ferrite_data::block_props::get(current).is_air {
@@ -345,8 +341,8 @@ pub fn in_water_or_rain(
     if !raining {
         return false;
     }
-    let (x, z) = (area.min.x.floor() as i32, area.min.z.floor() as i32);
-    let top = area.max.y.floor() as i32;
+    let (x, z) = (area.min.x.floor_i32(), area.min.z.floor_i32());
+    let top = area.max.y.floor_i32();
     (top + 1..=top + 320).all(|y| {
         physics::no_collision(
             blocks,
@@ -374,10 +370,10 @@ pub fn teleport_random(
     let (half_w, height) = (0.3, 2.9);
     for _ in 0..64 {
         let tx = pos.x + (rng.next_f64() - 0.5) * 64.0;
-        let mut y = pos.y.floor() as i32 + rng.next_int(32) - 16;
+        let mut y = pos.y.floor_i32() + rng.next_int(32) - 16;
         let tz = pos.z + (rng.next_f64() - 0.5) * 64.0;
-        let bx = tx.floor() as i32;
-        let bz = tz.floor() as i32;
+        let bx = tx.floor_i32();
+        let bz = tz.floor_i32();
         // Scan down until the block below is solid (blocks motion).
         let mut found_ground = false;
         while y > -64 {

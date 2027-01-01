@@ -11,7 +11,7 @@ use crate::physics::BlockGetter;
 use crate::rng::Rng;
 use crate::spawn::is_solid;
 use crate::turtle::{SEA_LEVEL, block_center, is_water_block};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 const WATER_TRIES: u32 = 10;
 const WATER_RANGE: i32 = 20;
@@ -20,11 +20,7 @@ const BEACH_RANGE: i32 = 8;
 const BEACH_RANGE_Y: i32 = 2;
 
 fn block_at(pos: Vec3) -> [i32; 3] {
-    [
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    ]
+    [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()]
 }
 
 /// The point a daylight drowned should move toward, or `None` when no goal applies.

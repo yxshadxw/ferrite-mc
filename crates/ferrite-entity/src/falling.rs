@@ -8,7 +8,7 @@
 use crate::physics::{self, BlockGetter};
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::{EntityKey, Rng, allocate_id, random_uuid};
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use std::sync::OnceLock;
 
 const GRAVITY: f64 = 0.04;
@@ -94,9 +94,9 @@ pub fn new_falling(pos: Vec3, state: u16) -> EntityRecord {
     // sand is invisible.
     data.spawn_data = i32::from(state);
     let start_pos = ferrite_protocol::types::BlockPos::new(
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
+        pos.x.floor_i32(),
+        pos.y.floor_i32(),
+        pos.z.floor_i32(),
     )
     .pack();
     data.metadata.define(
@@ -283,7 +283,7 @@ fn tick_falling(
     if is_powder(state) {
         let fluid_at = |p: Vec3| {
             world
-                .block_state(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+                .block_state(p.x.floor_i32(), p.y.floor_i32(), p.z.floor_i32())
                 .is_some_and(holds_water)
         };
         let now = store.pos(key).unwrap_or_default();
@@ -305,11 +305,7 @@ fn tick_falling(
         }
     }
     let pos = store.pos(key).unwrap_or_default();
-    let cell = [
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    ];
+    let cell = [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()];
     let mut vel = vel;
     let mut gone = false;
     let drops = falling.drop_item && rules.drops;

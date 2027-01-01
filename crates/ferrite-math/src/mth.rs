@@ -1,13 +1,15 @@
 //! Helpers mirroring vanilla's `Mth` (Minecraft math) class.
 
+use crate::FloorInt;
+
 /// Floors a `f64` to an `i32`, matching vanilla's `Mth.floor(double)`.
 pub fn floor(value: f64) -> i32 {
-    value.floor() as i32
+    value.floor_i32()
 }
 
 /// Floors an `f32` to an `i32`, matching vanilla's `Mth.floor(float)`.
 pub fn floor_f32(value: f32) -> i32 {
-    value.floor() as i32
+    value.floor_i32()
 }
 
 /// Interpolates from `start` to `end` by `delta`, matching vanilla's

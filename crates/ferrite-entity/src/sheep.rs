@@ -10,6 +10,7 @@ use crate::ai::MobEvent;
 use crate::mob::{self, MobKind, MobState};
 use crate::physics::BlockGetter;
 use crate::{EntityKey, EntityStore, Metadata, Rng};
+use ferrite_math::FloorInt;
 use ferrite_protocol::packets::play::MetaValue;
 
 /// Synched `Sheep.DATA_WOOL_ID` (`AgeableMob` owns 16 and 17).
@@ -285,11 +286,7 @@ pub fn tick_eat(
     let Some(pos) = store.pos(key) else {
         return false;
     };
-    let at = [
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    ];
+    let at = [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()];
     if state.eat_timer == 0 {
         if state.panic > 0 {
             return false;

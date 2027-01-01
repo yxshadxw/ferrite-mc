@@ -12,7 +12,7 @@ use crate::id::{EntityKey, allocate_id, random_uuid};
 use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use ferrite_data::entity_props::{self, EntityProps};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 
 /// Ticks a mob ignores further hits after being hurt (vanilla `invulnerableTime / 2`).
@@ -1782,11 +1782,7 @@ pub fn new_mob_with_difficulty(
         && let Some(mob) = data.mob.as_mut()
     {
         // `Turtle.finalizeSpawn`: the spawn block is the home position.
-        mob.home = Some([
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
-        ]);
+        mob.home = Some([pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()]);
     }
     if kind == MobKind::Panda {
         // `Panda.finalizeSpawn`: both genes are drawn from `Gene.getRandom`.

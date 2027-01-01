@@ -13,7 +13,7 @@ use crate::natural::{Category, SpawnCost};
 use crate::physics::BlockGetter;
 use crate::rng::Rng;
 use crate::store::EntityRecord;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// Vanilla minimum spawn distance from a player.
 pub const MIN_SPAWN_DISTANCE: f64 = 24.0;
@@ -279,7 +279,7 @@ impl LocalDifficulty {
 
     /// Vanilla `PatrolSpawner` group size: `ceil(effective difficulty) + 1` members.
     pub fn patrol_group_size(self) -> i32 {
-        self.value.ceil() as i32 + 1
+        self.value.ceil_i32() + 1
     }
 }
 
@@ -384,10 +384,8 @@ fn spawn_patrol_group(
     let player = players[player_index];
     let sign_x = if rng.next_int(2) == 0 { -1 } else { 1 };
     let sign_z = if rng.next_int(2) == 0 { -1 } else { 1 };
-    let x =
-        player.x.floor() as i32 + sign_x * (PATROL_MIN_OFFSET + rng.next_int(PATROL_OFFSET_SPAN));
-    let z =
-        player.z.floor() as i32 + sign_z * (PATROL_MIN_OFFSET + rng.next_int(PATROL_OFFSET_SPAN));
+    let x = player.x.floor_i32() + sign_x * (PATROL_MIN_OFFSET + rng.next_int(PATROL_OFFSET_SPAN));
+    let z = player.z.floor_i32() + sign_z * (PATROL_MIN_OFFSET + rng.next_int(PATROL_OFFSET_SPAN));
     let Some(y) = surface(env, x, z) else {
         return Vec::new();
     };
@@ -561,9 +559,9 @@ fn spawn_phantom_group(
     }
     let count = 1 + rng.next_int(max + 1);
     for _ in 0..count {
-        let x = player.pos.x.floor() as i32 + rng.next_int(PHANTOM_SPREAD * 2 + 1) - PHANTOM_SPREAD;
-        let z = player.pos.z.floor() as i32 + rng.next_int(PHANTOM_SPREAD * 2 + 1) - PHANTOM_SPREAD;
-        let y = player.pos.y.floor() as i32
+        let x = player.pos.x.floor_i32() + rng.next_int(PHANTOM_SPREAD * 2 + 1) - PHANTOM_SPREAD;
+        let z = player.pos.z.floor_i32() + rng.next_int(PHANTOM_SPREAD * 2 + 1) - PHANTOM_SPREAD;
+        let y = player.pos.y.floor_i32()
             + PHANTOM_MIN_HEIGHT
             + rng.next_int(PHANTOM_MAX_HEIGHT - PHANTOM_MIN_HEIGHT + 1);
         if !is_passable(env.block_state(x, y, z).unwrap_or(u16::MAX)) || !env.can_see_sky(x, y, z) {

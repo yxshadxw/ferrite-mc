@@ -6,7 +6,7 @@
 
 use crate::mob::{self, MobKind};
 use crate::{EntityKey, EntityStore, EquipmentSlot};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 
 /// `Strider.DATA_BOOST_TIME` (index 18 in 26.3).
@@ -197,9 +197,9 @@ pub fn go_to_lava(
         state.special_cooldown = 200 + rng.next_int(200) as u16;
     }
     let base = [
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
+        start.x.floor_i32(),
+        start.y.floor_i32(),
+        start.z.floor_i32(),
     ];
     let is_lava = |at: [i32; 3]| {
         blocks.block_state(at[0], at[1], at[2]).is_some_and(|s| {

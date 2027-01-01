@@ -15,7 +15,7 @@ use crate::physics::BlockGetter;
 use crate::rng::Rng;
 use crate::spawn::is_solid;
 use crate::store::EntityStore;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// `FollowMobGoal` stops closer than this and searches within `FOLLOW_MAX`.
 pub const FOLLOW_MIN: f64 = 3.0;
@@ -81,9 +81,9 @@ pub fn flight_goal(
         return None;
     }
     let base = [
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
+        start.x.floor_i32(),
+        start.y.floor_i32(),
+        start.z.floor_i32(),
     ];
     for _ in 0..10 {
         let x = base[0] + rng.next_int(WANDER_RANGE * 2 + 1) - WANDER_RANGE;

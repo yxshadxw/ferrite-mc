@@ -20,7 +20,7 @@ use crate::physics::BlockGetter;
 use crate::rng::Rng;
 use crate::store::{EntityRecord, EntityStore};
 use ferrite_data::block_props::FluidKind;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// `Turtle$TurtleLayEggGoal` starts only within 9 blocks of the home position.
 pub const HOME_RETURN_RADIUS: f64 = 9.0;
@@ -345,12 +345,12 @@ fn travel_step(
             // `TurtleTravelGoal.start`: +-512 x/z, +-4 y, clamped to the surface if above sea
             // level. The 34-chunk loaded-area check is approximated by the target chunk read.
             let mut target = [
-                start.x.floor() as i32 + rng.next_int(1025) - 512,
-                start.y.floor() as i32 + rng.next_int(9) - 4,
-                start.z.floor() as i32 + rng.next_int(1025) - 512,
+                start.x.floor_i32() + rng.next_int(1025) - 512,
+                start.y.floor_i32() + rng.next_int(9) - 4,
+                start.z.floor_i32() + rng.next_int(1025) - 512,
             ];
             if target[1] > SEA_LEVEL - 1 {
-                target[1] = start.y.floor() as i32;
+                target[1] = start.y.floor_i32();
             }
             blocks.block_state(target[0], target[1], target[2])?;
             if let Some(state) = mob::state_mut(store, key) {
@@ -483,11 +483,7 @@ fn in_water(blocks: &impl BlockGetter, start: Vec3) -> bool {
 }
 
 fn block_pos(pos: Vec3) -> [i32; 3] {
-    [
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    ]
+    [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()]
 }
 
 /// The block name and validated `(eggs, hatch)` of a `minecraft:turtle_egg` state.

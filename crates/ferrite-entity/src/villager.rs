@@ -28,7 +28,7 @@ use crate::mob::MobKind;
 use crate::physics::BlockGetter;
 use crate::store::EntityStore;
 use ferrite_inventory::Trade;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -700,7 +700,7 @@ impl VillagerState {
         if let Some(amp) = hero_amplifier {
             let ratio = 0.3 + 0.0625 * f32::from(amp);
             for offer in &mut offers {
-                let discount = ((offer.wants.count as f32 * ratio).floor() as i32).max(1);
+                let discount = ((offer.wants.count as f32 * ratio).floor_i32()).max(1);
                 offer.special_price -= discount;
             }
         }
@@ -711,7 +711,7 @@ impl VillagerState {
 /// Vanilla `AbstractVillager.updateSpecialPrices`: a positive reputation lowers the price by
 /// `floor(reputation * priceMultiplier)`, a negative one raises it by the same amount.
 pub fn reputation_price_adjustment(reputation: i32, price_multiplier: f32) -> i32 {
-    -((reputation as f32 * price_multiplier).floor() as i32)
+    -((reputation as f32 * price_multiplier).floor_i32())
 }
 
 /// Defines `AbstractVillager` synched data (`DATA_UNHAPPY_COUNTER`), shared by `Villager` and `WanderingTrader`.
@@ -781,9 +781,9 @@ pub fn nearest_workstation(
     origin: Vec3,
     wanted: Option<Profession>,
 ) -> Option<(Profession, [i32; 3])> {
-    let ox = origin.x.floor() as i32;
-    let oy = origin.y.floor() as i32;
-    let oz = origin.z.floor() as i32;
+    let ox = origin.x.floor_i32();
+    let oy = origin.y.floor_i32();
+    let oz = origin.z.floor_i32();
     let mut best: Option<(i32, Profession, [i32; 3])> = None;
     for dx in -WORKSTATION_RADIUS..=WORKSTATION_RADIUS {
         for dz in -WORKSTATION_RADIUS..=WORKSTATION_RADIUS {
@@ -834,9 +834,9 @@ pub fn nearest_poi(
     radius: i32,
     vertical: i32,
 ) -> Option<[i32; 3]> {
-    let ox = origin.x.floor() as i32;
-    let oy = origin.y.floor() as i32;
-    let oz = origin.z.floor() as i32;
+    let ox = origin.x.floor_i32();
+    let oy = origin.y.floor_i32();
+    let oz = origin.z.floor_i32();
     let mut best: Option<(i32, [i32; 3])> = None;
     for dx in -radius..=radius {
         for dz in -radius..=radius {
@@ -927,9 +927,9 @@ fn nearest_bed_where(
     origin: Vec3,
     occupied: impl Fn([i32; 3]) -> bool,
 ) -> Option<[i32; 3]> {
-    let ox = origin.x.floor() as i32;
-    let oy = origin.y.floor() as i32;
-    let oz = origin.z.floor() as i32;
+    let ox = origin.x.floor_i32();
+    let oy = origin.y.floor_i32();
+    let oz = origin.z.floor_i32();
     let mut best: Option<(i32, [i32; 3])> = None;
     for dx in -BED_RADIUS..=BED_RADIUS {
         for dz in -BED_RADIUS..=BED_RADIUS {
@@ -975,9 +975,9 @@ pub fn nearest_vacant_bed(
 
 /// The nearest bell around `origin`.
 pub fn nearest_bell(blocks: &impl BlockGetter, origin: Vec3) -> Option<[i32; 3]> {
-    let ox = origin.x.floor() as i32;
-    let oy = origin.y.floor() as i32;
-    let oz = origin.z.floor() as i32;
+    let ox = origin.x.floor_i32();
+    let oy = origin.y.floor_i32();
+    let oz = origin.z.floor_i32();
     let mut best: Option<(i32, [i32; 3])> = None;
     for dx in -BELL_RADIUS..=BELL_RADIUS {
         for dz in -BELL_RADIUS..=BELL_RADIUS {
@@ -1015,9 +1015,9 @@ pub fn workstation_reached(pos: Vec3, workstation: [i32; 3]) -> bool {
 /// Whether the block a villager would step into while walking along `yaw` is water or lava.
 pub fn ahead_is_liquid(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
     let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
-    let x = (pos.x - sin * 1.2).floor() as i32;
-    let z = (pos.z + cos * 1.2).floor() as i32;
-    for y in [pos.y.floor() as i32, pos.y.floor() as i32 - 1] {
+    let x = (pos.x - sin * 1.2).floor_i32();
+    let z = (pos.z + cos * 1.2).floor_i32();
+    for y in [pos.y.floor_i32(), pos.y.floor_i32() - 1] {
         if let Some(block) = blocks.block_state(x, y, z)
             && ferrite_data::block_props::get(block).fluid.is_some()
         {
@@ -1125,9 +1125,9 @@ pub fn tick(
     }
 
     let home = [
-        state.home[0].floor() as i32,
-        state.home[1].floor() as i32,
-        state.home[2].floor() as i32,
+        state.home[0].floor_i32(),
+        state.home[1].floor_i32(),
+        state.home[2].floor_i32(),
     ];
     if state.bell.is_some_and(|bell| !is_bell(blocks, bell)) {
         state.bell = None;
@@ -1709,7 +1709,7 @@ pub fn tick_breeding(
             continue;
         }
         let left = love.left.saturating_sub(1);
-        let block = |p: Vec3| [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+        let block = |p: Vec3| [p.x.floor_i32(), p.y.floor_i32(), p.z.floor_i32()];
         for (who, with, to) in [(key, partner_uuid, there), (partner, uuid, at)] {
             set_courting(
                 store,
@@ -1797,11 +1797,7 @@ pub fn tick_breeding(
                 Some(Courting {
                     partner: with,
                     left,
-                    at: [
-                        to.x.floor() as i32,
-                        to.y.floor() as i32,
-                        to.z.floor() as i32,
-                    ],
+                    at: [to.x.floor_i32(), to.y.floor_i32(), to.z.floor_i32()],
                 }),
             );
             store.push_status(who, 18);

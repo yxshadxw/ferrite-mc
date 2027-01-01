@@ -18,7 +18,7 @@
 //! whose player is missing is kept for [`ABSENT_GRACE_TICKS`] before it is dropped.
 
 use crate::store::{EntityStore, Flags, chunk_of};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::{
     FrameEncoder, Packet, VarInt, encode_packet,
     packets::play::{
@@ -232,7 +232,7 @@ impl TrackerState {
 
 /// Vanilla `Mth.packDegrees`.
 pub fn pack_degrees(angle: f32) -> u8 {
-    (angle * 256.0 / 360.0).floor() as i32 as u8
+    (angle * 256.0 / 360.0).floor_i32() as u8
 }
 
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round(v * 4096)`.
@@ -277,7 +277,7 @@ struct ViewerGrid {
 #[cfg(test)]
 impl ViewerGrid {
     fn cell(x: f64) -> i32 {
-        (x / GRID_CELL).floor() as i32
+        (x / GRID_CELL).floor_i32()
     }
 
     fn new<S>(viewers: &[Viewer<'_, S>]) -> Self {

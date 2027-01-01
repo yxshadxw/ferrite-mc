@@ -19,7 +19,7 @@ use crate::path;
 use crate::physics::{self, BlockGetter};
 use crate::rng::Rng;
 use crate::store::{EntityStore, Flags};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use uuid::Uuid;
 
 /// Vanilla `LivingEntity` gravity per tick.
@@ -545,11 +545,7 @@ const SPIDER_BRIGHT_LIGHT: u8 = 12;
 fn spider_sees_bright_light(blocks: &impl BlockGetter, pos: Vec3, kind: MobKind) -> bool {
     let eye = pos.y + f64::from(kind.props().eye_height);
     blocks
-        .brightness(
-            pos.x.floor() as i32,
-            eye.floor() as i32,
-            pos.z.floor() as i32,
-        )
+        .brightness(pos.x.floor_i32(), eye.floor_i32(), pos.z.floor_i32())
         .is_some_and(|level| level >= SPIDER_BRIGHT_LIGHT)
 }
 
@@ -1078,8 +1074,8 @@ impl TargetGrid {
         let mut min_cz = i32::MAX;
         let mut max_cz = i32::MIN;
         for t in players {
-            let cx = (t.pos.x.floor() as i32) >> 4;
-            let cz = (t.pos.z.floor() as i32) >> 4;
+            let cx = (t.pos.x.floor_i32()) >> 4;
+            let cz = (t.pos.z.floor_i32()) >> 4;
             min_cx = min_cx.min(cx);
             max_cx = max_cx.max(cx);
             min_cz = min_cz.min(cz);
@@ -1100,16 +1096,16 @@ impl TargetGrid {
             let width = self.width as usize;
             for (idx, t) in players.iter().enumerate() {
                 self.by_uuid.insert(t.uuid, idx);
-                let cx = (t.pos.x.floor() as i32) >> 4;
-                let cz = (t.pos.z.floor() as i32) >> 4;
+                let cx = (t.pos.x.floor_i32()) >> 4;
+                let cz = (t.pos.z.floor_i32()) >> 4;
                 let ci = (cz - min_cz) as usize * width + (cx - min_cx) as usize;
                 self.dense[ci].push(idx);
             }
         } else {
             for (idx, t) in players.iter().enumerate() {
                 self.by_uuid.insert(t.uuid, idx);
-                let cx = (t.pos.x.floor() as i32) >> 4;
-                let cz = (t.pos.z.floor() as i32) >> 4;
+                let cx = (t.pos.x.floor_i32()) >> 4;
+                let cz = (t.pos.z.floor_i32()) >> 4;
                 self.cells.entry((cx, cz)).or_default().push(idx);
             }
         }
@@ -1147,10 +1143,10 @@ impl TargetGrid {
         {
             return Some(target);
         }
-        let min_cx = ((pos.x - range).floor() as i32) >> 4;
-        let max_cx = ((pos.x + range).floor() as i32) >> 4;
-        let min_cz = ((pos.z - range).floor() as i32) >> 4;
-        let max_cz = ((pos.z + range).floor() as i32) >> 4;
+        let min_cx = ((pos.x - range).floor_i32()) >> 4;
+        let max_cx = ((pos.x + range).floor_i32()) >> 4;
+        let min_cz = ((pos.z - range).floor_i32()) >> 4;
+        let max_cz = ((pos.z + range).floor_i32()) >> 4;
         let mut best: Option<(f64, &'a Target)> = None;
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
@@ -1184,10 +1180,10 @@ impl TargetGrid {
         }
         let eye = pos.y + eye_height;
         let max_sq = max_distance * max_distance;
-        let min_cx = ((pos.x - max_distance).floor() as i32) >> 4;
-        let max_cx = ((pos.x + max_distance).floor() as i32) >> 4;
-        let min_cz = ((pos.z - max_distance).floor() as i32) >> 4;
-        let max_cz = ((pos.z + max_distance).floor() as i32) >> 4;
+        let min_cx = ((pos.x - max_distance).floor_i32()) >> 4;
+        let max_cx = ((pos.x + max_distance).floor_i32()) >> 4;
+        let min_cz = ((pos.z - max_distance).floor_i32()) >> 4;
+        let max_cz = ((pos.z + max_distance).floor_i32()) >> 4;
         let mut best: Option<(f64, Vec3)> = None;
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
@@ -1223,10 +1219,10 @@ impl TargetGrid {
         const SAFE_R_SQ: f64 = SAFE_R * SAFE_R;
         const MAX_R: f64 = 128.0;
         let mut best = f64::INFINITY;
-        let min_cx = ((pos.x - SAFE_R).floor() as i32) >> 4;
-        let max_cx = ((pos.x + SAFE_R).floor() as i32) >> 4;
-        let min_cz = ((pos.z - SAFE_R).floor() as i32) >> 4;
-        let max_cz = ((pos.z + SAFE_R).floor() as i32) >> 4;
+        let min_cx = ((pos.x - SAFE_R).floor_i32()) >> 4;
+        let max_cx = ((pos.x + SAFE_R).floor_i32()) >> 4;
+        let min_cz = ((pos.z - SAFE_R).floor_i32()) >> 4;
+        let max_cz = ((pos.z + SAFE_R).floor_i32()) >> 4;
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
                 let Some(indices) = self.cell_indices(cx, cz) else {
@@ -1262,10 +1258,10 @@ impl TargetGrid {
             }
             return best;
         }
-        let min_cx2 = ((pos.x - MAX_R).floor() as i32) >> 4;
-        let max_cx2 = ((pos.x + MAX_R).floor() as i32) >> 4;
-        let min_cz2 = ((pos.z - MAX_R).floor() as i32) >> 4;
-        let max_cz2 = ((pos.z + MAX_R).floor() as i32) >> 4;
+        let min_cx2 = ((pos.x - MAX_R).floor_i32()) >> 4;
+        let max_cx2 = ((pos.x + MAX_R).floor_i32()) >> 4;
+        let min_cz2 = ((pos.z - MAX_R).floor_i32()) >> 4;
+        let max_cz2 = ((pos.z + MAX_R).floor_i32()) >> 4;
         for cx in min_cx2..=max_cx2 {
             for cz in min_cz2..=max_cz2 {
                 if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
@@ -1835,9 +1831,9 @@ pub fn tick_full_with_scratch(
                     (0, 0, -1),
                 ][rng.next_int(6) as usize];
                 let cell = [
-                    at.x.floor() as i32 + dx,
-                    (at.y + 0.5).floor() as i32 + dy,
-                    at.z.floor() as i32 + dz,
+                    at.x.floor_i32() + dx,
+                    (at.y + 0.5).floor_i32() + dy,
+                    at.z.floor_i32() + dz,
                 ];
                 if blocks
                     .block_state(cell[0], cell[1], cell[2])
@@ -1863,9 +1859,9 @@ pub fn tick_full_with_scratch(
             }) && rng.next_int(4) == 0
                 && let Some(origin) = store.pos(key)
             {
-                let bx = origin.x.floor() as i32;
-                let by = origin.y.floor() as i32;
-                let bz = origin.z.floor() as i32;
+                let bx = origin.x.floor_i32();
+                let by = origin.y.floor_i32();
+                let bz = origin.z.floor_i32();
                 for _ in 0..5 {
                     let tx = bx + rng.next_int(17) - 8;
                     let ty = by + rng.next_int(17) - 8;
@@ -1933,9 +1929,9 @@ pub fn tick_full_with_scratch(
             });
         }
 
-        let start_bx = start.x.floor() as i32;
-        let start_by = start.y.floor() as i32;
-        let start_bz = start.z.floor() as i32;
+        let start_bx = start.x.floor_i32();
+        let start_by = start.y.floor_i32();
+        let start_bz = start.z.floor_i32();
         let bright_now = *monsters_burn
             && kind.is_bow_skeleton()
             && bright_outside.unwrap_or_else(|| {
@@ -4592,9 +4588,9 @@ pub fn tick_full_with_scratch(
                 MobKind::Strider => {
                     // Vanilla `Strider`: prefers lava and avoids water.
                     let block_at = blocks.block_state(
-                        start.x.floor() as i32,
-                        start.y.floor() as i32,
-                        start.z.floor() as i32,
+                        start.x.floor_i32(),
+                        start.y.floor_i32(),
+                        start.z.floor_i32(),
                     );
                     let fluid = block_at.and_then(|s| ferrite_data::block_props::get(s).fluid);
                     let in_water_here = matches!(
@@ -5628,9 +5624,9 @@ pub fn tick_full_with_scratch(
         // Vanilla `WebBlock`, `SweetBerryBushBlock`, `PowderSnowBlock` inside-block slowdowns.
         let feet_block = blocks
             .block_state(
-                start.x.floor() as i32,
-                start.y.floor() as i32,
-                start.z.floor() as i32,
+                start.x.floor_i32(),
+                start.y.floor_i32(),
+                start.z.floor_i32(),
             )
             .and_then(ferrite_data::blocks::state)
             .map(|(name, _)| name);
@@ -5726,9 +5722,9 @@ pub fn tick_full_with_scratch(
             .then(|| {
                 blocks
                     .block_state(
-                        end_pos.x.floor() as i32,
-                        (end_pos.y - 0.2).floor() as i32,
-                        end_pos.z.floor() as i32,
+                        end_pos.x.floor_i32(),
+                        (end_pos.y - 0.2).floor_i32(),
+                        end_pos.z.floor_i32(),
                     )
                     .and_then(ferrite_data::blocks::state)
                     .map(|(name, _)| name)
@@ -5752,9 +5748,9 @@ pub fn tick_full_with_scratch(
             Some("minecraft:pointed_dripstone") => {
                 let tip = blocks
                     .block_state(
-                        end_pos.x.floor() as i32,
-                        (end_pos.y - 0.2).floor() as i32,
-                        end_pos.z.floor() as i32,
+                        end_pos.x.floor_i32(),
+                        (end_pos.y - 0.2).floor_i32(),
+                        end_pos.z.floor_i32(),
                     )
                     .and_then(ferrite_data::blocks::state)
                     .is_some_and(|(_, props)| {
@@ -5791,9 +5787,9 @@ pub fn tick_full_with_scratch(
             matches!(kind, MobKind::Slime | MobKind::MagmaCube) && on_ground && !was_on_ground;
         let ground = if on_ground {
             blocks.block_state(
-                end_pos.x.floor() as i32,
-                (end_pos.y - 0.2).floor() as i32,
-                end_pos.z.floor() as i32,
+                end_pos.x.floor_i32(),
+                (end_pos.y - 0.2).floor_i32(),
+                end_pos.z.floor_i32(),
             )
         } else {
             None
@@ -6062,7 +6058,7 @@ fn wander_speed(kind: MobKind) -> f64 {
 }
 
 fn mob_path_range(state: &mob::MobState) -> i32 {
-    let base = state.tuned.follow_range(state.kind).ceil() as i32;
+    let base = state.tuned.follow_range(state.kind).ceil_i32();
     match state.kind {
         // Vanilla `Villager`: `getNavigation().setRequiredPathLength(48.0F)`.
         MobKind::Villager => base.max(48),
@@ -6428,9 +6424,9 @@ fn phantom_circle_point(
         p = select_next(&mut angle, clockwise, distance, height);
     }
     let (bx, by, bz) = (
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
+        start.x.floor_i32(),
+        start.y.floor_i32(),
+        start.z.floor_i32(),
     );
     let empty = |dy: i32| {
         blocks
@@ -6726,9 +6722,9 @@ fn fangs_ground(
     min_y: f64,
     max_y: f64,
 ) -> Option<f64> {
-    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
-    let mut y = max_y.floor() as i32;
-    let floor = min_y.floor() as i32 - 1;
+    let (bx, bz) = (x.floor_i32(), z.floor_i32());
+    let mut y = max_y.floor_i32();
+    let floor = min_y.floor_i32() - 1;
     while y >= floor {
         let below = blocks.block_state(bx, y - 1, bz);
         let here = blocks.block_state(bx, y, bz);
@@ -6790,8 +6786,8 @@ const FLEE_VERTICAL: i32 = 7;
 /// to the air above it, and one in fluid or fire is refused. Unloaded blocks pass, since the mob
 /// cannot tell. Returns the destination's y.
 fn flee_ground(blocks: &impl BlockGetter, x: f64, y: f64, z: f64) -> Option<f64> {
-    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
-    for by in (y.floor() as i32..).take(8) {
+    let (bx, bz) = (x.floor_i32(), z.floor_i32());
+    for by in (y.floor_i32()..).take(8) {
         let Some(state) = blocks.block_state(bx, by, bz) else {
             return Some(f64::from(by));
         };
@@ -6904,9 +6900,9 @@ fn ground_friction_at(blocks: &impl BlockGetter, pos: Vec3) -> f64 {
     physics::friction(
         blocks,
         (
-            pos.x.floor() as i32,
-            (pos.y - 0.500_001).floor() as i32,
-            pos.z.floor() as i32,
+            pos.x.floor_i32(),
+            (pos.y - 0.500_001).floor_i32(),
+            pos.z.floor_i32(),
         ),
     )
 }
@@ -6919,9 +6915,9 @@ fn find_closest_water(
     range_xz: i32,
     range_y: i32,
 ) -> Option<Vec3> {
-    let bx = start.x.floor() as i32;
-    let by = start.y.floor() as i32;
-    let bz = start.z.floor() as i32;
+    let bx = start.x.floor_i32();
+    let by = start.y.floor_i32();
+    let bz = start.z.floor_i32();
     let mut best: Option<(i32, [i32; 3])> = None;
     for dy in -range_y..=range_y {
         for dx in -range_xz..=range_xz {
@@ -6944,7 +6940,7 @@ fn find_closest_water(
 /// `flee_ground`) and drops an airborne sample down onto the floor below it, refusing cliffs.
 fn panic_ground(blocks: &impl BlockGetter, x: f64, y: f64, z: f64) -> Option<f64> {
     let mut by = flee_ground(blocks, x, y, z)? as i32;
-    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+    let (bx, bz) = (x.floor_i32(), z.floor_i32());
     for _ in 0..8 {
         match blocks.block_state(bx, by - 1, bz) {
             Some(below) if crate::spawn::is_solid(below) => {
@@ -7127,10 +7123,10 @@ fn tempt_target(
 
 fn ahead_is_fluid(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
     let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
-    let y = pos.y.floor() as i32;
+    let y = pos.y.floor_i32();
     for step in [1.0, 2.0] {
-        let x = (pos.x - sin * step).floor() as i32;
-        let z = (pos.z + cos * step).floor() as i32;
+        let x = (pos.x - sin * step).floor_i32();
+        let z = (pos.z + cos * step).floor_i32();
         for probe_y in [y, y - 1] {
             if let Some(state) = blocks.block_state(x, probe_y, z)
                 && usize::from(state) < ferrite_data::blocks::STATE_COUNT
@@ -7147,9 +7143,9 @@ fn ahead_is_fluid(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
 /// navigation is willing to drop. Always `false` for a mob that is itself in the air.
 fn ahead_is_cliff(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
     let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
-    let y = pos.y.floor() as i32;
+    let y = pos.y.floor_i32();
     let supported = |x: f64, z: f64| {
-        let (x, z) = (x.floor() as i32, z.floor() as i32);
+        let (x, z) = (x.floor_i32(), z.floor_i32());
         (0..=4).any(|depth| {
             blocks.block_state(x, y - depth, z).is_none_or(|state| {
                 usize::from(state) >= ferrite_data::blocks::STATE_COUNT
@@ -7167,9 +7163,9 @@ fn ahead_is_cliff(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
 
 fn ahead_is_wall(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
     let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
-    let x = (pos.x - sin * 0.9).floor() as i32;
-    let z = (pos.z + cos * 0.9).floor() as i32;
-    let y = pos.y.floor() as i32;
+    let x = (pos.x - sin * 0.9).floor_i32();
+    let z = (pos.z + cos * 0.9).floor_i32();
+    let y = pos.y.floor_i32();
     blocks
         .block_state(x, y + 1, z)
         .filter(|s| usize::from(*s) < ferrite_data::blocks::STATE_COUNT)
@@ -7178,10 +7174,10 @@ fn ahead_is_wall(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
 
 fn ahead_is_water_safe(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
     let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
-    let y = pos.y.floor() as i32;
+    let y = pos.y.floor_i32();
     for step in [1.0, 2.0] {
-        let x = (pos.x - sin * step).floor() as i32;
-        let z = (pos.z + cos * step).floor() as i32;
+        let x = (pos.x - sin * step).floor_i32();
+        let z = (pos.z + cos * step).floor_i32();
         let solid_at_y = blocks
             .block_state(x, y, z)
             .filter(|s| usize::from(*s) < ferrite_data::blocks::STATE_COUNT)
@@ -7432,11 +7428,7 @@ fn tick_block_hazards(
     let on_ground = store
         .flags(key)
         .is_some_and(|flags| flags.has(Flags::ON_GROUND));
-    let (bx, by, bz) = (
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    );
+    let (bx, by, bz) = (pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32());
     let fire_immune = kind.is_fire_immune();
     let mut in_powder_snow = false;
     if let Some((name, props)) = blocks
@@ -7540,7 +7532,7 @@ fn tick_block_hazards(
         } else {
             1.0
         };
-        let eye_y = (pos.y + f64::from(kind.props().eye_height) * baby_scale).floor() as i32;
+        let eye_y = (pos.y + f64::from(kind.props().eye_height) * baby_scale).floor_i32();
         if let Some(state_id) = blocks.block_state(bx, eye_y, bz) {
             let props = ferrite_data::block_props::get(state_id);
             if props.blocks_motion && props.full_collision && props.can_occlude {
@@ -7556,7 +7548,7 @@ fn tick_block_hazards(
         && !fire_immune
         && !fire_res
         && blocks
-            .block_state(bx, (pos.y - 0.2).floor() as i32, bz)
+            .block_state(bx, (pos.y - 0.2).floor_i32(), bz)
             .and_then(ferrite_data::blocks::state)
             .is_some_and(|(name, _)| name == "minecraft:magma_block")
     {
@@ -7574,9 +7566,9 @@ fn fish_in_water(blocks: &impl BlockGetter, start: Vec3) -> bool {
     crate::turtle::is_water_block(
         blocks,
         [
-            start.x.floor() as i32,
-            start.y.floor() as i32,
-            start.z.floor() as i32,
+            start.x.floor_i32(),
+            start.y.floor_i32(),
+            start.z.floor_i32(),
         ],
     )
 }
@@ -7629,9 +7621,9 @@ const WATER_STROLL_TICKS: f64 = 25.0;
 /// horizontal distance.
 fn find_shore(blocks: &impl BlockGetter, start: Vec3, rng: &mut Rng) -> Option<(f32, f64)> {
     let (x0, y0, z0) = (
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
+        start.x.floor_i32(),
+        start.y.floor_i32(),
+        start.z.floor_i32(),
     );
     let mut best: Option<(f32, f64)> = None;
     for _ in 0..20 {
@@ -8602,16 +8594,16 @@ fn follow_path_with(
         });
     if timer == 0 || (len > 0 && index >= len) {
         let goal = [
-            target.x.floor() as i32,
-            target.y.floor() as i32,
-            target.z.floor() as i32,
+            target.x.floor_i32(),
+            target.y.floor_i32(),
+            target.z.floor_i32(),
         ];
         let found = path::find_path_best_effort(
             blocks,
             [
-                start.x.floor() as i32,
-                start.y.floor() as i32,
-                start.z.floor() as i32,
+                start.x.floor_i32(),
+                start.y.floor_i32(),
+                start.z.floor_i32(),
             ],
             goal,
             max_range,
@@ -8646,9 +8638,9 @@ fn follow_path_with(
         // face so `HORIZONTAL_COLLISION` drives `spider::climb_velocity`.
         if options.can_climb && horiz < 0.75 && wy > start.y + 0.25 {
             let (bx, by, bz) = (
-                start.x.floor() as i32,
-                start.y.floor() as i32,
-                start.z.floor() as i32,
+                start.x.floor_i32(),
+                start.y.floor_i32(),
+                start.z.floor_i32(),
             );
             let look_ahead = path[usize::from(index) + 1..usize::from(len)]
                 .iter()
@@ -8682,9 +8674,9 @@ fn follow_path_with(
         // solid wall face so `HORIZONTAL_COLLISION` stays active and the spider does not fall.
         if options.can_climb && wy <= start.y + 0.25 && (start.y - wy).abs() < 0.75 {
             let (bx, by, bz) = (
-                start.x.floor() as i32,
-                start.y.floor() as i32,
-                start.z.floor() as i32,
+                start.x.floor_i32(),
+                start.y.floor_i32(),
+                start.z.floor_i32(),
             );
             let has_floor = blocks
                 .block_state(bx, by - 1, bz)
@@ -8739,9 +8731,9 @@ fn blink(
     rng: &mut Rng,
 ) -> Option<(Vec3, Vec3)> {
     for _ in 0..8 {
-        let x = start.x.floor() as i32 + rng.next_int(17) - 8;
-        let z = start.z.floor() as i32 + rng.next_int(17) - 8;
-        let y = start.y.floor() as i32 + rng.next_int(5) - 2;
+        let x = start.x.floor_i32() + rng.next_int(17) - 8;
+        let z = start.z.floor_i32() + rng.next_int(17) - 8;
+        let y = start.y.floor_i32() + rng.next_int(5) - 2;
         if path::start_node(blocks, [x, y, z]) == Some([x, y, z]) {
             let to = Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5);
             crate::tracker::teleport(store, key, to, Vec3::ZERO);

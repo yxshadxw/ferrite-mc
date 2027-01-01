@@ -15,7 +15,7 @@ use crate::mob::{self, MobKind};
 use crate::physics::BlockGetter;
 use crate::rng::Rng;
 use crate::store::{EntityStore, Flags};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// `GoatAi.RAM_PREPARE_TIME` (20 ticks).
 pub const RAM_PREPARE_TIME: u16 = 20;
@@ -293,9 +293,9 @@ fn hits_snap_block(blocks: &impl BlockGetter, start: Vec3, target: Vec3) -> bool
     if len <= 1.0e-6 {
         return false;
     }
-    let nx = (start.x + (dir.x / len) * 0.7).floor() as i32;
-    let ny = start.y.floor() as i32;
-    let nz = (start.z + (dir.z / len) * 0.7).floor() as i32;
+    let nx = (start.x + (dir.x / len) * 0.7).floor_i32();
+    let ny = start.y.floor_i32();
+    let nz = (start.z + (dir.z / len) * 0.7).floor_i32();
     for dy in [0, 1] {
         if let Some(state) = blocks.block_state(nx, ny + dy, nz)
             && let Some((name, _)) = ferrite_data::blocks::state(state)
@@ -401,9 +401,9 @@ pub fn pick_long_jump_velocity(
     height: i32,
     rng: &mut Rng,
 ) -> Option<Vec3> {
-    let bx = start.x.floor() as i32;
-    let by = start.y.floor() as i32;
-    let bz = start.z.floor() as i32;
+    let bx = start.x.floor_i32();
+    let by = start.y.floor_i32();
+    let bz = start.z.floor_i32();
     let span_xz = width * 2 + 1;
     let span_y = height + 2;
     for _ in 0..10 {

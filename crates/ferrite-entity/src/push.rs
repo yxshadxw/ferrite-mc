@@ -6,7 +6,7 @@ use crate::physics::BlockGetter;
 use crate::store::{EntityStore, Flags};
 use crate::vehicle::{is_boat_name, is_minecart_name};
 use ferrite_math::fx::FxMap;
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use uuid::Uuid;
 
 /// A player, who lives outside the entity store.
@@ -456,7 +456,7 @@ struct Cells(FxMap<(i32, i32), Vec<usize>>);
 
 impl Cells {
     fn covered(area: AABB) -> impl Iterator<Item = (i32, i32)> {
-        let cell = |v: f64| (v.floor() as i32) >> 2;
+        let cell = |v: f64| (v.floor_i32()) >> 2;
         let (west, east) = (cell(area.min.x), cell(area.max.x));
         let (north, south) = (cell(area.min.z), cell(area.max.z));
         (west..=east).flat_map(move |x| (north..=south).map(move |z| (x, z)))

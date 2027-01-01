@@ -10,7 +10,7 @@ use crate::id::{EntityKey, allocate_id, random_uuid};
 use crate::mob;
 use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use uuid::Uuid;
 
 /// Centre of the circle: the end's world origin.
@@ -361,7 +361,7 @@ pub fn breath_aim(pos: Vec3, yaw: f32) -> Vec3 {
 /// the block it found.
 pub fn breath_floor(head_y: f64, bottom: i32, is_empty: impl Fn(i32) -> bool) -> f64 {
     let mut y = head_y;
-    while is_empty(y.floor() as i32) {
+    while is_empty(y.floor_i32()) {
         y -= 1.0;
         if y < f64::from(bottom) {
             y = head_y;

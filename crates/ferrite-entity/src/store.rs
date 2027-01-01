@@ -26,7 +26,7 @@ use crate::metadata::Metadata;
 use crate::mob::{MobKind, MobState};
 use crate::tracker::TrackerState;
 use crate::villager::VillagerState;
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use ferrite_protocol::{
     Encode,
     packets::play::{MetaEntry, MetaValue},
@@ -332,7 +332,7 @@ impl EntityRecord {
 
 /// The chunk containing a position.
 pub fn chunk_of(pos: Vec3) -> (i32, i32) {
-    ((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4)
+    ((pos.x.floor_i32()) >> 4, (pos.z.floor_i32()) >> 4)
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -15,7 +15,7 @@ use crate::physics::{self, BlockGetter};
 use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::{allocate_id, random_uuid};
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use ferrite_protocol::packets::play::{ItemStack, MetaValue};
 use std::sync::OnceLock;
 use uuid::Uuid;
@@ -155,7 +155,7 @@ pub fn tipped_effects(stack: &ferrite_item::ItemStack) -> Vec<crate::effect::Mob
         .map(|mut effect| {
             // `MobEffectInstance.withScaledDuration`; an endless effect (-1) stays endless.
             if effect.duration != -1 {
-                effect.duration = ((effect.duration as f32 * scale).floor() as i32).max(1);
+                effect.duration = ((effect.duration as f32 * scale).floor_i32()).max(1);
             }
             effect
         })
@@ -811,7 +811,7 @@ pub fn tick_thrown(
                     let delta = target - pos;
                     let open = |axis: usize| {
                         let d = [delta.x, delta.y, delta.z][axis];
-                        let mut cell = [pos.x, pos.y, pos.z].map(|v| v.floor() as i32);
+                        let mut cell = [pos.x, pos.y, pos.z].map(|v| v.floor_i32());
                         cell[axis] += d.signum() as i32;
                         d.abs() >= 1.0
                             && blocks
@@ -883,11 +883,7 @@ pub fn tick_thrown(
             post_shot(store, key, state.owner);
         }
         let block = wall.as_ref().map(|wall| wall.block);
-        let cell = [
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
-        ];
+        let cell = [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()];
         let land = |store: &mut EntityStore,
                     landings: &mut Vec<Landing>,
                     hit: HitTarget,

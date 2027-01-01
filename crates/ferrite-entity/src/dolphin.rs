@@ -16,7 +16,7 @@ use crate::mob;
 use crate::rng::Rng;
 use crate::store::{EntityStore, Flags};
 use crate::turtle::is_water_block;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// `ItemGoal.drop`: pickup delay of a dropped item.
 pub const DROP_PICKUP_DELAY: i32 = 40;
@@ -181,11 +181,7 @@ pub fn tick_dolphin_items(
         if d > PICKUP_REACH_SQR
             || !is_water_block(
                 blocks,
-                [
-                    pos.x.floor() as i32,
-                    pos.y.floor() as i32,
-                    pos.z.floor() as i32,
-                ],
+                [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()],
             )
         {
             continue;
@@ -448,9 +444,9 @@ pub fn tick_breath(
     if on_ground && !in_water {
         // `TryFindLiquidGoal`: the nearest water within 8 blocks.
         let (bx, by, bz) = (
-            start.x.floor() as i32,
-            start.y.floor() as i32,
-            start.z.floor() as i32,
+            start.x.floor_i32(),
+            start.y.floor_i32(),
+            start.z.floor_i32(),
         );
         let mut best: Option<(i32, [i32; 3])> = None;
         for dx in -8..=8 {
