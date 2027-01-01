@@ -242,6 +242,8 @@ struct CacheShard {
     /// Counts every block or block-entity write to a chunk of this shard (see
     /// [`AnvilChunkSource::mutation_epoch`]).
     mutations: u64,
+    /// How many of them hoppers made by moving items (see [`HopperMoves`]).
+    moves: u64,
     /// Chunks a region holds (a player's view, `/forceload`, a transfer under way), with the
     /// number of holders. They are never evicted.
     in_use: FxMap<(i32, i32), u32>,
@@ -253,6 +255,7 @@ impl CacheShard {
             dirty: FxMap::default(),
             pending_relight: FxSet::default(),
             mutations: 0,
+            moves: 0,
             in_use: FxMap::default(),
         }
     }
@@ -473,6 +476,12 @@ impl AnvilChunkSource {
     /// in between, which lets idle hoppers skip their container scans.
     pub fn mutation_epoch(&self, cx: i32, cz: i32) -> u64 {
         self.shard(cx, cz).read().mutations
+    }
+    /// [`Self::mutation_epoch`] without what hoppers moved: while it stays the same, nobody but
+    /// them wrote to the chunk.
+    pub(super) fn foreign_epoch(&self, cx: i32, cz: i32) -> u64 {
+        let shard = self.shard(cx, cz).read();
+        shard.mutations - shard.moves
     }
     fn shard(&self, x: i32, z: i32) -> &parking_lot::RwLock<CacheShard> {
         &self.shards[shard_index(x, z)].0
@@ -3938,9 +3947,32 @@ fn encode_column_packet(
         Ok(shared_frame_only(encoder, &packet))
     })
 }
+thread_local! {
+    /// Whether this thread holds a [`HopperMoves`].
+    static HOPPER_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, what this thread writes to blocks is items that hoppers move, and
+/// [`AnvilChunkSource::foreign_epoch`] leaves it out.
+pub(super) struct HopperMoves(());
+
+impl HopperMoves {
+    pub(super) fn begin() -> Self {
+        HOPPER_MOVES.set(true);
+        Self(())
+    }
+}
+
+impl Drop for HopperMoves {
+    fn drop(&mut self) {
+        HOPPER_MOVES.set(false);
+    }
+}
+
 /// Drop any cached packet for chunk `(x, z)` in O(1) after a block or light change.
 fn invalidate(shard: &mut CacheShard, pending: &AtomicUsize, stats: &Stats, x: i32, z: i32) {
     shard.mutations += 1;
+    shard.moves += u64::from(HOPPER_MOVES.get());
     let removed = shard.entries.remove(&(x, z));
     if matches!(removed, Some(Entry::Pending { .. })) {
         pending.fetch_sub(1, Ordering::Release);
