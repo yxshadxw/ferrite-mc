@@ -238,7 +238,7 @@ impl GlobalPlayer {
             slot: u32::MAX,
         }
     }
-    fn info(&self) -> PlayerInfo {
+    pub(super) fn info(&self) -> PlayerInfo {
         PlayerInfo {
             uuid: self.uuid,
             name: self.name.clone(),
@@ -246,6 +246,15 @@ impl GlobalPlayer {
             chat_session: self.chat.session_data().cloned(),
             game_mode: VarInt(self.game_mode),
         }
+    }
+    /// Whether `entry` has this player's name and skin.
+    pub(super) fn has_profile_of(&self, entry: &PlayerInfo) -> bool {
+        entry.name == self.name && entry.properties == self.properties
+    }
+    /// Whether the rest of `entry` is still what [`Self::info`] says.
+    pub(super) fn matches(&self, entry: &PlayerInfo) -> bool {
+        entry.game_mode.0 == self.game_mode
+            && entry.chat_session.as_ref() == self.chat.session_data()
     }
 }
 fn tell(player: &GlobalPlayer, text: &str) {
@@ -1237,6 +1246,8 @@ pub struct GlobalRegion {
     /// Shared encoder matching server compression config so multi-viewer movement and chat
     /// broadcasts compress wire frames once per message instead of once per recipient.
     shared_encoder: Option<Arc<FrameEncoder>>,
+    /// The list of the last join, for the next ones.
+    roster: super::roster::Roster,
     /// The runtime of the connections, to wake their writers together ([`WakeBatch`]).
     runtime: Option<tokio::runtime::Handle>,
     tick_input: Arc<TickInput>,
@@ -1268,6 +1279,7 @@ impl Default for GlobalRegion {
             visible: Vec::new(),
             timings: None,
             shared_encoder: None,
+            roster: super::roster::Roster::default(),
             runtime: None,
             tick_input: Arc::new(TickInput::default()),
             single_scratch: WorkerScratch::default(),
@@ -1512,13 +1524,11 @@ impl GlobalRegion {
     pub fn join(&mut self, mut p: GlobalPlayer) {
         let _wakes = self.wake_together();
         let joined = encode_for_fanout(self.shared_encoder.as_deref(), &p.info());
-        let mut all_entries = Vec::with_capacity(self.players.len() + 1);
         for old in self.players.values() {
             let _ = old.outbound.send(joined.clone());
-            all_entries.push(old.info());
         }
-        all_entries.push(p.info());
-        let _ = p.outbound.send(packet(&PlayerInfoBatch(all_entries)));
+        self.roster
+            .send(&self.players, &p, self.shared_encoder.as_deref());
         let join_fallback = format!("{} joined the game", p.name);
         let join_msg = p.join_message.take().unwrap_or_else(|| {
             Some(PlainText::translatable(
@@ -2049,6 +2059,7 @@ impl GlobalRegion {
     }
 
     pub fn tick(&mut self) {
+        self.roster.tick();
         let timings = self.timings.clone();
         let _tick = timings.as_ref().map(|t| t.scope("global-tick"));
         let _tracking = timings.as_ref().map(|t| t.scope("entity-tracking"));

@@ -1398,6 +1398,7 @@ mod random_tick;
 mod redstone;
 mod region;
 pub mod region_panic;
+mod roster;
 mod selectors;
 mod survival;
 mod trades;
