@@ -1404,6 +1404,7 @@ mod random_tick;
 mod redstone;
 mod region;
 pub mod region_panic;
+mod roster;
 mod selectors;
 mod survival;
 mod trades;
@@ -2604,6 +2605,7 @@ fn create_world_scheduler(
         Box::new(|_| {})
     };
     let mut global_region = GlobalRegion::default();
+    global_region.set_runtime(tokio::runtime::Handle::try_current().ok());
     if let Some((threshold, level, skip_incompressible)) = shared_compression {
         global_region.set_shared_compression(threshold, level, skip_incompressible);
     }
