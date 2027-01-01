@@ -421,7 +421,12 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     let bbox = store.bbox(key).unwrap();
     let no_gravity = store.flags(key).unwrap().has(Flags::NO_GRAVITY);
     let mut vel = old_vel;
-    let (water_depth, lava_depth) = physics::fluid_heights(blocks, bbox);
+    let open = physics::in_the_open(blocks, bbox);
+    let (water_depth, lava_depth) = if open {
+        (0.0, 0.0)
+    } else {
+        physics::fluid_heights(blocks, bbox)
+    };
     // `Entity.baseTick`: what burns loses one health a second.
     let data = store.data_mut(key).unwrap();
     if data.burning > 0 {
@@ -445,7 +450,7 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         vel.y -= GRAVITY;
     }
     store.set_vel(key, vel);
-    let stuck = !physics::no_collision(blocks, bbox.deflate_all(1.0E-7));
+    let stuck = !open && !physics::no_collision(blocks, bbox.deflate_all(1.0E-7));
     store.flags_mut(key).unwrap().set(Flags::NO_PHYSICS, stuck);
     if stuck {
         let center = Vec3::new(old_pos.x, (bbox.min.y + bbox.max.y) / 2.0, old_pos.z);
@@ -458,7 +463,8 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         && (tick_count as i64 + i64::from(id)) % 4 != 0;
     if !resting {
         physics::move_entity(store, key, vel, blocks);
-        if touch(store, key, old_pos, blocks) {
+        let stayed = store.pos(key) == Some(old_pos);
+        if !(open && stayed) && touch(store, key, old_pos, blocks) {
             return;
         }
         let pos = store.pos(key).unwrap();
@@ -478,7 +484,8 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         store.set_vel(key, vel);
     }
     // `applyEffectsFromBlocksForLastMovements`: the blocks act a second time.
-    if touch(store, key, old_pos, blocks) {
+    let stayed = store.pos(key) == Some(old_pos);
+    if !(open && stayed) && touch(store, key, old_pos, blocks) {
         return;
     }
     let pos = store.pos(key).unwrap();

@@ -49,6 +49,34 @@ fn state_props(state: Option<u16>) -> Option<&'static block_props::BlockProps> {
 
 const FULL: [[f64; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
 
+/// Whether nothing but air is around `bounds` and nothing below reaches up into it. Then no fluid
+/// holds what is there, no block hurts or slows it and it is not inside one, which saves asking
+/// for each. `false` says nothing: the box may still touch no block.
+pub(crate) fn in_the_open(blocks: &impl BlockGetter, bounds: AABB) -> bool {
+    const ROOM: f64 = 1.0E-5;
+    let lo = |v: f64| (v - ROOM).floor_i32();
+    let hi = |v: f64| (v + ROOM).floor_i32();
+    // What lies on a block is a hair above it, or exactly on it.
+    let floor = (bounds.min.y + ROOM).floor_i32();
+    if bounds.min.y < f64::from(floor) {
+        return false;
+    }
+    for x in lo(bounds.min.x)..=hi(bounds.max.x) {
+        for z in lo(bounds.min.z)..=hi(bounds.max.z) {
+            if (floor..=hi(bounds.max.y)).any(|y| blocks.block_state(x, y, z) != Some(0)) {
+                return false;
+            }
+            let below = blocks.block_state(x, floor - 1, z);
+            if below != Some(0)
+                && (is_moving(below) || shape(below).iter().any(|cuboid| cuboid[4] > 1.0))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn shape(state: Option<u16>) -> &'static [[f64; 6]] {
     match state.filter(|s| usize::from(*s) < ferrite_data::blocks::STATE_COUNT) {
         Some(state) => block_props::collision_shape(state),
