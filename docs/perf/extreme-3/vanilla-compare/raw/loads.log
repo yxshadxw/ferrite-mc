@@ -1,0 +1,69 @@
+1 idle vanilla FAILED TypeError("'<' not supported between instances of 'NoneType' and 'int'")
+1 idle ferrite {'ms_per_tick': 0.26, 'flat_cpu_ms_per_tick': 0.453, 'tps': 20.081, 'cpu_percent_20tps': 3.25, 'rss_mib': 118.449}  |  39s
+1 items vanilla {'ms_per_tick': 15.447, 'flat_cpu_ms_per_tick': 16.146, 'tps': 20.043, 'cpu_percent_20tps': 37.591, 'rss_mib': 1189.316} Test passed. Count: 4096 | Test passed. Count: 4096 83s
+1 items ferrite {'ms_per_tick': 11.947, 'flat_cpu_ms_per_tick': 21.846, 'tps': 20.073, 'cpu_percent_20tps': 29.652, 'rss_mib': 201.004} Test passed. Count: 4096 | Test passed. Count: 4096 59s
+1 mobs vanilla {'ms_per_tick': 13.609, 'flat_cpu_ms_per_tick': 15.705, 'tps': 19.997, 'cpu_percent_20tps': 31.245, 'rss_mib': 1923.473} 1024 alive, 1012 moved in 3 s | 1023 alive, 294 moved in 3 s 101s
+1 mobs ferrite {'ms_per_tick': 3.572, 'flat_cpu_ms_per_tick': 6.246, 'tps': 20.079, 'cpu_percent_20tps': 15.83, 'rss_mib': 148.051} 1024 alive, 1022 moved in 3 s | 1024 alive, 893 moved in 3 s 51s
+1 night_paths vanilla {'ms_per_tick': 6.003, 'flat_cpu_ms_per_tick': 6.669, 'tps': 19.996, 'cpu_percent_20tps': 21.163, 'rss_mib': 1203.18} 256 alive, 245 moved in 3 s | 256 alive, 256 moved in 3 s 97s
+1 night_paths ferrite {'ms_per_tick': 1.512, 'flat_cpu_ms_per_tick': 2.688, 'tps': 20.08, 'cpu_percent_20tps': 7.915, 'rss_mib': 125.805} 256 alive, 167 moved in 3 s | 256 alive, 169 moved in 3 s 42s
+1 hoppers vanilla {'ms_per_tick': 1.113, 'flat_cpu_ms_per_tick': 1.138, 'tps': 20.076, 'cpu_percent_20tps': 6.581, 'rss_mib': 1192.043} 6 different contents:  following block data: [{count: 50, Slot: 0b, id: "minecraft:cobblestone"}, {count: 14, Slot: 1b, id: "minecraft:dirt"}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 69s
+1 hoppers ferrite {'ms_per_tick': 8.639, 'flat_cpu_ms_per_tick': 15.622, 'tps': 19.914, 'cpu_percent_20tps': 20.747, 'rss_mib': 137.641} 6 different contents:  following block data: [{count: 51, Slot: 0b, id: "minecraft:cobblestone"}, {count: 13, Slot: 1b, id: "minecraft:dirt"}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 176s
+1 redstone vanilla {'ms_per_tick': 8.475, 'flat_cpu_ms_per_tick': 9.802, 'tps': 19.994, 'cpu_percent_20tps': 21.744, 'rss_mib': 1199.562} on in 40 looks: lamp 40, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 12 86s
+1 redstone ferrite {'ms_per_tick': 1.77, 'flat_cpu_ms_per_tick': 3.164, 'tps': 20.081, 'cpu_percent_20tps': 6.749, 'rss_mib': 113.914} on in 40 looks: lamp 39, lamp 39, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 13 35s
+1 tnt vanilla {'round_ms': 3018.124, 'round_cpu_ms': 3560.0, 'first_round_ms': 4488.776, 'round_ticks': 206.0} tnt left: Test failed; hole 10726; drops 79 74s
+1 tnt ferrite {'round_ms': 1811.404, 'round_cpu_ms': 3215.0, 'first_round_ms': 1848.709, 'round_ticks': 202.0} tnt left: Test failed; hole 10820; drops 797 36s
+1 fluids vanilla {'round_ms': 780.571, 'round_cpu_ms': 1390.0, 'first_round_ms': 1210.352, 'round_ticks': 300.0} water 16320, lava 11520 43s
+1 fluids ferrite {'round_ms': 636.943, 'round_cpu_ms': 1005.0, 'first_round_ms': 663.816, 'round_ticks': 304.0} water 16320, lava 11520 34s
+2 idle ferrite {'ms_per_tick': 0.264, 'flat_cpu_ms_per_tick': 0.459, 'tps': 20.081, 'cpu_percent_20tps': 3.0, 'rss_mib': 115.395}  |  39s
+2 idle vanilla FAILED TypeError("'<' not supported between instances of 'NoneType' and 'int'")
+2 items ferrite {'ms_per_tick': 8.969, 'flat_cpu_ms_per_tick': 16.019, 'tps': 20.074, 'cpu_percent_20tps': 25.655, 'rss_mib': 198.734} Test passed. Count: 4096 | Test passed. Count: 4096 53s
+2 items vanilla {'ms_per_tick': 19.999, 'flat_cpu_ms_per_tick': 20.867, 'tps': 19.997, 'cpu_percent_20tps': 45.41, 'rss_mib': 1195.172} Test passed. Count: 4096 | Test passed. Count: 4096 101s
+2 mobs ferrite {'ms_per_tick': 3.124, 'flat_cpu_ms_per_tick': 5.51, 'tps': 20.079, 'cpu_percent_20tps': 13.08, 'rss_mib': 143.191} 1024 alive, 1021 moved in 3 s | 1024 alive, 865 moved in 3 s 41s
+2 mobs vanilla {'ms_per_tick': 11.998, 'flat_cpu_ms_per_tick': 13.056, 'tps': 19.997, 'cpu_percent_20tps': 26.996, 'rss_mib': 1192.77} 1024 alive, 993 moved in 3 s | 1024 alive, 259 moved in 3 s 85s
+2 night_paths ferrite {'ms_per_tick': 1.43, 'flat_cpu_ms_per_tick': 2.543, 'tps': 19.997, 'cpu_percent_20tps': 7.999, 'rss_mib': 123.984} 256 alive, 173 moved in 3 s | 256 alive, 177 moved in 3 s 41s
+2 night_paths vanilla {'ms_per_tick': 5.484, 'flat_cpu_ms_per_tick': 6.265, 'tps': 19.995, 'cpu_percent_20tps': 20.328, 'rss_mib': 1208.332} 256 alive, 246 moved in 3 s | 256 alive, 252 moved in 3 s 93s
+2 hoppers ferrite {'ms_per_tick': 8.8, 'flat_cpu_ms_per_tick': 15.34, 'tps': 20.081, 'cpu_percent_20tps': 22.58, 'rss_mib': 136.168} 6 different contents:  following block data: [{count: 51, Slot: 0b, id: "minecraft:cobblestone"}, {count: 13, Slot: 1b, id: "minecraft:dirt"}] | 2 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 186s
+2 hoppers vanilla {'ms_per_tick': 1.066, 'flat_cpu_ms_per_tick': 1.129, 'tps': 19.989, 'cpu_percent_20tps': 7.163, 'rss_mib': 1197.371} 6 different contents:  following block data: [{count: 50, Slot: 0b, id: "minecraft:cobblestone"}, {count: 14, Slot: 1b, id: "minecraft:dirt"}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 63s
+2 redstone ferrite {'ms_per_tick': 1.937, 'flat_cpu_ms_per_tick': 3.394, 'tps': 20.081, 'cpu_percent_20tps': 7.666, 'rss_mib': 114.184} on in 40 looks: lamp 40, lamp 40, dust 15 | on in 40 looks: lamp 40, lamp 40, dust 12 39s
+2 redstone vanilla {'ms_per_tick': 9.597, 'flat_cpu_ms_per_tick': 10.913, 'tps': 19.995, 'cpu_percent_20tps': 24.161, 'rss_mib': 1186.07} on in 40 looks: lamp 40, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 13 89s
+2 tnt ferrite {'round_ms': 1851.754, 'round_cpu_ms': 3340.0, 'first_round_ms': 1667.45, 'round_ticks': 202.0} tnt left: Test failed; hole 10505; drops 758 35s
+2 tnt vanilla {'round_ms': 2775.394, 'round_cpu_ms': 3485.0, 'first_round_ms': 4836.713, 'round_ticks': 205.0} tnt left: Test failed; hole 10697; drops 57 74s
+2 fluids ferrite {'round_ms': 750.985, 'round_cpu_ms': 1265.0, 'first_round_ms': 559.854, 'round_ticks': 304.0} water 16320, lava 11520 31s
+2 fluids vanilla {'round_ms': 777.719, 'round_cpu_ms': 1445.0, 'first_round_ms': 1574.134, 'round_ticks': 301.0} water 16320, lava 11520 45s
+3 idle vanilla FAILED TypeError("'<' not supported between instances of 'NoneType' and 'int'")
+3 idle ferrite {'ms_per_tick': 0.291, 'flat_cpu_ms_per_tick': 0.511, 'tps': 20.081, 'cpu_percent_20tps': 3.166, 'rss_mib': 116.453}  |  44s
+3 items vanilla {'ms_per_tick': 14.711, 'flat_cpu_ms_per_tick': 16.047, 'tps': 19.996, 'cpu_percent_20tps': 43.158, 'rss_mib': 1188.184} Test passed. Count: 4096 | Test passed. Count: 4096 81s
+3 items ferrite {'ms_per_tick': 10.798, 'flat_cpu_ms_per_tick': 19.55, 'tps': 20.072, 'cpu_percent_20tps': 29.234, 'rss_mib': 208.293} Test passed. Count: 4096 | Test passed. Count: 4096 62s
+3 mobs vanilla {'ms_per_tick': 12.237, 'flat_cpu_ms_per_tick': 13.621, 'tps': 19.996, 'cpu_percent_20tps': 30.827, 'rss_mib': 1207.832} 1024 alive, 996 moved in 3 s | 1024 alive, 283 moved in 3 s 90s
+3 mobs ferrite {'ms_per_tick': 3.564, 'flat_cpu_ms_per_tick': 6.589, 'tps': 20.08, 'cpu_percent_20tps': 13.664, 'rss_mib': 145.301} 1024 alive, 1018 moved in 3 s | 1024 alive, 870 moved in 3 s 46s
+3 night_paths vanilla {'ms_per_tick': 6.029, 'flat_cpu_ms_per_tick': 6.844, 'tps': 19.996, 'cpu_percent_20tps': 18.413, 'rss_mib': 1235.531} 256 alive, 247 moved in 3 s | 256 alive, 256 moved in 3 s 93s
+3 night_paths ferrite {'ms_per_tick': 1.443, 'flat_cpu_ms_per_tick': 2.461, 'tps': 20.08, 'cpu_percent_20tps': 7.749, 'rss_mib': 126.117} 256 alive, 180 moved in 3 s | 256 alive, 187 moved in 3 s 41s
+3 hoppers vanilla {'ms_per_tick': 1.01, 'flat_cpu_ms_per_tick': 1.062, 'tps': 19.993, 'cpu_percent_20tps': 6.331, 'rss_mib': 1189.73} 6 different contents:  following block data: [{count: 50, Slot: 0b, id: "minecraft:cobblestone"}, {count: 14, Slot: 1b, id: "minecraft:dirt"}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 62s
+3 hoppers ferrite {'ms_per_tick': 8.31, 'flat_cpu_ms_per_tick': 14.331, 'tps': 20.081, 'cpu_percent_20tps': 20.248, 'rss_mib': 138.324} 7 different contents:  following block data: [{count: 51, Slot: 0b, id: "minecraft:cobblestone"}, {count: 13, Slot: 1b, id: "minecraft:dirt"}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 154s
+3 redstone vanilla {'ms_per_tick': 7.757, 'flat_cpu_ms_per_tick': 8.968, 'tps': 19.997, 'cpu_percent_20tps': 20.497, 'rss_mib': 1189.129} on in 40 looks: lamp 40, lamp 40, dust 13 | on in 40 looks: lamp 40, lamp 40, dust 11 81s
+3 redstone ferrite {'ms_per_tick': 1.535, 'flat_cpu_ms_per_tick': 2.7, 'tps': 20.081, 'cpu_percent_20tps': 5.499, 'rss_mib': 113.625} on in 40 looks: lamp 40, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 39, dust 13 33s
+3 tnt vanilla {'round_ms': 2637.095, 'round_cpu_ms': 3230.0, 'first_round_ms': 3999.193, 'round_ticks': 211.0} tnt left: Test failed; hole 10896; drops 80 68s
+3 tnt ferrite {'round_ms': 1714.566, 'round_cpu_ms': 2920.0, 'first_round_ms': 1670.353, 'round_ticks': 202.0} tnt left: Test failed; hole 10768; drops 787 34s
+3 fluids vanilla {'round_ms': 714.93, 'round_cpu_ms': 1305.0, 'first_round_ms': 1329.841, 'round_ticks': 300.0} water 16320, lava 11520 41s
+3 fluids ferrite {'round_ms': 622.906, 'round_cpu_ms': 970.0, 'first_round_ms': 460.001, 'round_ticks': 304.0} water 16320, lava 11520 34s
+4 idle ferrite {'ms_per_tick': 0.273, 'flat_cpu_ms_per_tick': 0.478, 'tps': 20.081, 'cpu_percent_20tps': 3.0, 'rss_mib': 118.254}  |  39s
+4 idle vanilla FAILED TypeError("'<' not supported between instances of 'NoneType' and 'int'")
+4 items ferrite {'ms_per_tick': 9.613, 'flat_cpu_ms_per_tick': 17.187, 'tps': 20.072, 'cpu_percent_20tps': 26.069, 'rss_mib': 203.492} Test passed. Count: 4096 | Test passed. Count: 4096 56s
+4 items vanilla {'ms_per_tick': 14.486, 'flat_cpu_ms_per_tick': 15.488, 'tps': 19.996, 'cpu_percent_20tps': 36.41, 'rss_mib': 1191.32} Test passed. Count: 4096 | Test passed. Count: 4096 81s
+4 mobs ferrite {'ms_per_tick': 3.288, 'flat_cpu_ms_per_tick': 5.748, 'tps': 20.079, 'cpu_percent_20tps': 13.247, 'rss_mib': 147.691} 1024 alive, 1021 moved in 3 s | 1024 alive, 891 moved in 3 s 46s
+4 mobs vanilla {'ms_per_tick': 14.353, 'flat_cpu_ms_per_tick': 15.852, 'tps': 19.997, 'cpu_percent_20tps': 29.329, 'rss_mib': 1187.543} 1024 alive, 987 moved in 3 s | 1024 alive, 257 moved in 3 s 94s
+4 night_paths ferrite {'ms_per_tick': 1.269, 'flat_cpu_ms_per_tick': 2.224, 'tps': 20.081, 'cpu_percent_20tps': 6.916, 'rss_mib': 125.086} 256 alive, 182 moved in 3 s | 256 alive, 181 moved in 3 s 42s
+4 night_paths vanilla {'ms_per_tick': 5.101, 'flat_cpu_ms_per_tick': 5.993, 'tps': 19.997, 'cpu_percent_20tps': 16.164, 'rss_mib': 1205.727} 256 alive, 246 moved in 3 s | 256 alive, 246 moved in 3 s 83s
+4 hoppers ferrite {'ms_per_tick': 6.584, 'flat_cpu_ms_per_tick': 11.007, 'tps': 20.082, 'cpu_percent_20tps': 16.748, 'rss_mib': 141.566} 6 different contents:  following block data: [{count: 51, Slot: 0b, id: "minecraft:cobblestone"}, {count: 13, Slot: 1b, id: "minecraft:dirt"}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 136s
+4 hoppers vanilla {'ms_per_tick': 0.964, 'flat_cpu_ms_per_tick': 1.008, 'tps': 19.997, 'cpu_percent_20tps': 5.416, 'rss_mib': 1197.293} 6 different contents:  following block data: [{count: 50, Slot: 0b, id: "minecraft:cobblestone"}, {count: 14, Slot: 1b, id: "minecraft:dirt"}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: "minecraft:dirt"}, {count: 63, Slot: 1b, id: "minecraft:dirt"}] 56s
+4 redstone ferrite {'ms_per_tick': 1.406, 'flat_cpu_ms_per_tick': 2.355, 'tps': 20.081, 'cpu_percent_20tps': 5.333, 'rss_mib': 114.102} on in 40 looks: lamp 39, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 13 49s
+4 redstone vanilla {'ms_per_tick': 7.716, 'flat_cpu_ms_per_tick': 8.988, 'tps': 19.996, 'cpu_percent_20tps': 19.33, 'rss_mib': 1177.199} on in 40 looks: lamp 40, lamp 40, dust 13 | on in 40 looks: lamp 40, lamp 40, dust 12 79s
+4 tnt ferrite {'round_ms': 1489.252, 'round_cpu_ms': 2550.0, 'first_round_ms': 1377.577, 'round_ticks': 203.0} tnt left: Test failed; hole 10467; drops 787 32s
+4 tnt vanilla {'round_ms': 2492.827, 'round_cpu_ms': 2985.0, 'first_round_ms': 3518.404, 'round_ticks': 202.5} tnt left: Test failed; hole 10830; drops 70 65s
+4 fluids ferrite {'round_ms': 577.561, 'round_cpu_ms': 895.0, 'first_round_ms': 515.029, 'round_ticks': 304.0} water 16320, lava 11520 33s
+4 fluids vanilla {'round_ms': 756.2, 'round_cpu_ms': 1325.0, 'first_round_ms': 1422.677, 'round_ticks': 300.0} water 16320, lava 11520 43s
+5 idle vanilla FAILED TypeError("'<' not supported between instances of 'NoneType' and 'int'")
+
+thread 'main' (15128) panicked at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/io/stdio.rs:1209:9:
+failed printing to stdout: Broken pipe (os error 32)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

@@ -16,6 +16,8 @@ FERRITE = Path(os.environ.get("FERRITE_BIN", ROOT / "target/release/ferrite-serv
 JAR = ROOT / "vanilla/26.3/server.jar"
 JAVA = ["java", "-Xms1G", "-Xmx4G"]
 DRAIN = os.environ.get("DRAIN_BIN", "/home/user/drain")
+# Asked for by its id, because a selector would look through every entity of the load.
+CLOCK = "00000000-0000-0000-0000-000000000001"
 TICK = os.sysconf("SC_CLK_TCK")
 
 
@@ -104,12 +106,12 @@ class Lab:
         return int(re.search(field + r":\s+(\d+)", text)[1]) / 1024
 
     def age(self):
-        found = re.search(r"data: (-?\d+)s", self.run("execute as @e[tag=clock] run data get entity @s Age"))
+        found = re.search(r"data: (-?\d+)s", self.run(f"data get entity {CLOCK} Age"))
         return int(found[1]) if found else None
 
     def clock(self, place="80 200 80"):
         """An item that ages: its age counts the ticks of the part of the world it is in."""
-        self.run(f"summon item {place} {{NoGravity:1b,Invulnerable:1b,PickupDelay:32767,Age:-32000s,Tags:[clock],"
+        self.run(f"summon item {place} {{NoGravity:1b,Invulnerable:1b,UUID:[I;0,0,0,1],PickupDelay:32767,Age:-32000s,Tags:[clock],"
                  'Item:{id:"minecraft:stone",count:1}}')
         end = time.monotonic() + 20
         while (self.age() or -32000) < -31998:
@@ -118,7 +120,7 @@ class Lab:
             time.sleep(0.05)
 
     def rewind(self):
-        self.run("data merge entity @e[tag=clock,limit=1] {Age:-32000s}")
+        self.run("data merge entity " + CLOCK + " {Age:-32000s}")
 
     def window(self, seconds):
         """(ticks, wall seconds, CPU seconds) of a stretch of time."""
@@ -136,9 +138,12 @@ class Lab:
             self.rewind()
             time.sleep(0.02)
             cpu, age, began = self.cpu(), self.age(), time.monotonic()
-            goal = age + min(ticks - done, 30000)
+            goal, pause = age + min(ticks - done, 12000), 0.1
+            # Few questions: each one costs the server time. The pauses follow the speed so far.
             while (now := self.age()) < goal:
-                time.sleep(0.005)
+                if now > age:
+                    pause = (goal - now) * (time.monotonic() - began) / (now - age)
+                time.sleep(min(max(pause, 0.01), 20))
             done, wall, spent = done + now - age, wall + time.monotonic() - began, spent + self.cpu() - cpu
         return done, wall, spent
 

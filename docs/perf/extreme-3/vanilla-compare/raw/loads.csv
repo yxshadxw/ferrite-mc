@@ -1,0 +1,349 @@
+rep,load,kind,metric,value
+1,idle,vanilla,failed,"TypeError(""'<' not supported between instances of 'NoneType' and 'int'"")"
+1,idle,ferrite,ms_per_tick,0.2603
+1,idle,ferrite,flat_cpu_ms_per_tick,0.4529
+1,idle,ferrite,tps,20.0814
+1,idle,ferrite,cpu_percent_20tps,3.2497
+1,idle,ferrite,rss_mib,118.4492
+1,idle,ferrite,evidence, | 
+1,items,vanilla,ms_per_tick,15.4465
+1,items,vanilla,flat_cpu_ms_per_tick,16.1462
+1,items,vanilla,tps,20.0429
+1,items,vanilla,cpu_percent_20tps,37.5908
+1,items,vanilla,rss_mib,1189.3164
+1,items,vanilla,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+1,items,ferrite,ms_per_tick,11.9471
+1,items,ferrite,flat_cpu_ms_per_tick,21.8462
+1,items,ferrite,tps,20.0733
+1,items,ferrite,cpu_percent_20tps,29.6518
+1,items,ferrite,rss_mib,201.0039
+1,items,ferrite,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+1,mobs,vanilla,ms_per_tick,13.6092
+1,mobs,vanilla,flat_cpu_ms_per_tick,15.7049
+1,mobs,vanilla,tps,19.9969
+1,mobs,vanilla,cpu_percent_20tps,31.2452
+1,mobs,vanilla,rss_mib,1923.4727
+1,mobs,vanilla,evidence,"1024 alive, 1012 moved in 3 s | 1023 alive, 294 moved in 3 s"
+1,mobs,ferrite,ms_per_tick,3.5718
+1,mobs,ferrite,flat_cpu_ms_per_tick,6.2458
+1,mobs,ferrite,tps,20.0792
+1,mobs,ferrite,cpu_percent_20tps,15.8301
+1,mobs,ferrite,rss_mib,148.0508
+1,mobs,ferrite,evidence,"1024 alive, 1022 moved in 3 s | 1024 alive, 893 moved in 3 s"
+1,night_paths,vanilla,ms_per_tick,6.0033
+1,night_paths,vanilla,flat_cpu_ms_per_tick,6.6694
+1,night_paths,vanilla,tps,19.9961
+1,night_paths,vanilla,cpu_percent_20tps,21.1625
+1,night_paths,vanilla,rss_mib,1203.1797
+1,night_paths,vanilla,evidence,"256 alive, 245 moved in 3 s | 256 alive, 256 moved in 3 s"
+1,night_paths,ferrite,ms_per_tick,1.5119
+1,night_paths,ferrite,flat_cpu_ms_per_tick,2.6878
+1,night_paths,ferrite,tps,20.0799
+1,night_paths,ferrite,cpu_percent_20tps,7.9153
+1,night_paths,ferrite,rss_mib,125.8047
+1,night_paths,ferrite,evidence,"256 alive, 167 moved in 3 s | 256 alive, 169 moved in 3 s"
+1,hoppers,vanilla,ms_per_tick,1.1132
+1,hoppers,vanilla,flat_cpu_ms_per_tick,1.1375
+1,hoppers,vanilla,tps,20.0756
+1,hoppers,vanilla,cpu_percent_20tps,6.5808
+1,hoppers,vanilla,rss_mib,1192.0430
+1,hoppers,vanilla,evidence,"6 different contents:  following block data: [{count: 50, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 14, Slot: 1b, id: ""minecraft:dirt""}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+1,hoppers,ferrite,ms_per_tick,8.6388
+1,hoppers,ferrite,flat_cpu_ms_per_tick,15.6221
+1,hoppers,ferrite,tps,19.9143
+1,hoppers,ferrite,cpu_percent_20tps,20.7475
+1,hoppers,ferrite,rss_mib,137.6406
+1,hoppers,ferrite,evidence,"6 different contents:  following block data: [{count: 51, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 13, Slot: 1b, id: ""minecraft:dirt""}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+1,redstone,vanilla,ms_per_tick,8.4751
+1,redstone,vanilla,flat_cpu_ms_per_tick,9.8016
+1,redstone,vanilla,tps,19.9944
+1,redstone,vanilla,cpu_percent_20tps,21.7439
+1,redstone,vanilla,rss_mib,1199.5625
+1,redstone,vanilla,evidence,"on in 40 looks: lamp 40, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 12"
+1,redstone,ferrite,ms_per_tick,1.7699
+1,redstone,ferrite,flat_cpu_ms_per_tick,3.1641
+1,redstone,ferrite,tps,20.0806
+1,redstone,ferrite,cpu_percent_20tps,6.7491
+1,redstone,ferrite,rss_mib,113.9141
+1,redstone,ferrite,evidence,"on in 40 looks: lamp 39, lamp 39, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 13"
+1,tnt,vanilla,round_ms,3018.1242
+1,tnt,vanilla,round_cpu_ms,3560.0000
+1,tnt,vanilla,first_round_ms,4488.7760
+1,tnt,vanilla,round_ticks,206.0000
+1,tnt,vanilla,evidence,tnt left: Test failed; hole 10726; drops 79
+1,tnt,ferrite,round_ms,1811.4043
+1,tnt,ferrite,round_cpu_ms,3215.0000
+1,tnt,ferrite,first_round_ms,1848.7095
+1,tnt,ferrite,round_ticks,202.0000
+1,tnt,ferrite,evidence,tnt left: Test failed; hole 10820; drops 797
+1,fluids,vanilla,round_ms,780.5707
+1,fluids,vanilla,round_cpu_ms,1390.0000
+1,fluids,vanilla,first_round_ms,1210.3519
+1,fluids,vanilla,round_ticks,300.0000
+1,fluids,vanilla,evidence,"water 16320, lava 11520"
+1,fluids,ferrite,round_ms,636.9435
+1,fluids,ferrite,round_cpu_ms,1005.0000
+1,fluids,ferrite,first_round_ms,663.8156
+1,fluids,ferrite,round_ticks,304.0000
+1,fluids,ferrite,evidence,"water 16320, lava 11520"
+2,idle,ferrite,ms_per_tick,0.2643
+2,idle,ferrite,flat_cpu_ms_per_tick,0.4595
+2,idle,ferrite,tps,20.0810
+2,idle,ferrite,cpu_percent_20tps,2.9996
+2,idle,ferrite,rss_mib,115.3945
+2,idle,ferrite,evidence, | 
+2,idle,vanilla,failed,"TypeError(""'<' not supported between instances of 'NoneType' and 'int'"")"
+2,items,ferrite,ms_per_tick,8.9689
+2,items,ferrite,flat_cpu_ms_per_tick,16.0188
+2,items,ferrite,tps,20.0740
+2,items,ferrite,cpu_percent_20tps,25.6547
+2,items,ferrite,rss_mib,198.7344
+2,items,ferrite,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+2,items,vanilla,ms_per_tick,19.9994
+2,items,vanilla,flat_cpu_ms_per_tick,20.8669
+2,items,vanilla,tps,19.9969
+2,items,vanilla,cpu_percent_20tps,45.4097
+2,items,vanilla,rss_mib,1195.1719
+2,items,vanilla,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+2,mobs,ferrite,ms_per_tick,3.1236
+2,mobs,ferrite,flat_cpu_ms_per_tick,5.5096
+2,mobs,ferrite,tps,20.0790
+2,mobs,ferrite,cpu_percent_20tps,13.0805
+2,mobs,ferrite,rss_mib,143.1914
+2,mobs,ferrite,evidence,"1024 alive, 1021 moved in 3 s | 1024 alive, 865 moved in 3 s"
+2,mobs,vanilla,ms_per_tick,11.9982
+2,mobs,vanilla,flat_cpu_ms_per_tick,13.0565
+2,mobs,vanilla,tps,19.9969
+2,mobs,vanilla,cpu_percent_20tps,26.9958
+2,mobs,vanilla,rss_mib,1192.7695
+2,mobs,vanilla,evidence,"1024 alive, 993 moved in 3 s | 1024 alive, 259 moved in 3 s"
+2,night_paths,ferrite,ms_per_tick,1.4296
+2,night_paths,ferrite,flat_cpu_ms_per_tick,2.5428
+2,night_paths,ferrite,tps,19.9975
+2,night_paths,ferrite,cpu_percent_20tps,7.9990
+2,night_paths,ferrite,rss_mib,123.9844
+2,night_paths,ferrite,evidence,"256 alive, 173 moved in 3 s | 256 alive, 177 moved in 3 s"
+2,night_paths,vanilla,ms_per_tick,5.4841
+2,night_paths,vanilla,flat_cpu_ms_per_tick,6.2646
+2,night_paths,vanilla,tps,19.9950
+2,night_paths,vanilla,cpu_percent_20tps,20.3283
+2,night_paths,vanilla,rss_mib,1208.3320
+2,night_paths,vanilla,evidence,"256 alive, 246 moved in 3 s | 256 alive, 252 moved in 3 s"
+2,hoppers,ferrite,ms_per_tick,8.7996
+2,hoppers,ferrite,flat_cpu_ms_per_tick,15.3395
+2,hoppers,ferrite,tps,20.0807
+2,hoppers,ferrite,cpu_percent_20tps,22.5804
+2,hoppers,ferrite,rss_mib,136.1680
+2,hoppers,ferrite,evidence,"6 different contents:  following block data: [{count: 51, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 13, Slot: 1b, id: ""minecraft:dirt""}] | 2 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+2,hoppers,vanilla,ms_per_tick,1.0664
+2,hoppers,vanilla,flat_cpu_ms_per_tick,1.1294
+2,hoppers,vanilla,tps,19.9891
+2,hoppers,vanilla,cpu_percent_20tps,7.1628
+2,hoppers,vanilla,rss_mib,1197.3711
+2,hoppers,vanilla,evidence,"6 different contents:  following block data: [{count: 50, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 14, Slot: 1b, id: ""minecraft:dirt""}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+2,redstone,ferrite,ms_per_tick,1.9368
+2,redstone,ferrite,flat_cpu_ms_per_tick,3.3942
+2,redstone,ferrite,tps,20.0812
+2,redstone,ferrite,cpu_percent_20tps,7.6659
+2,redstone,ferrite,rss_mib,114.1836
+2,redstone,ferrite,evidence,"on in 40 looks: lamp 40, lamp 40, dust 15 | on in 40 looks: lamp 40, lamp 40, dust 12"
+2,redstone,vanilla,ms_per_tick,9.5968
+2,redstone,vanilla,flat_cpu_ms_per_tick,10.9127
+2,redstone,vanilla,tps,19.9949
+2,redstone,vanilla,cpu_percent_20tps,24.1605
+2,redstone,vanilla,rss_mib,1186.0703
+2,redstone,vanilla,evidence,"on in 40 looks: lamp 40, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 13"
+2,tnt,ferrite,round_ms,1851.7537
+2,tnt,ferrite,round_cpu_ms,3340.0000
+2,tnt,ferrite,first_round_ms,1667.4497
+2,tnt,ferrite,round_ticks,202.0000
+2,tnt,ferrite,evidence,tnt left: Test failed; hole 10505; drops 758
+2,tnt,vanilla,round_ms,2775.3940
+2,tnt,vanilla,round_cpu_ms,3485.0000
+2,tnt,vanilla,first_round_ms,4836.7132
+2,tnt,vanilla,round_ticks,205.0000
+2,tnt,vanilla,evidence,tnt left: Test failed; hole 10697; drops 57
+2,fluids,ferrite,round_ms,750.9852
+2,fluids,ferrite,round_cpu_ms,1265.0000
+2,fluids,ferrite,first_round_ms,559.8545
+2,fluids,ferrite,round_ticks,304.0000
+2,fluids,ferrite,evidence,"water 16320, lava 11520"
+2,fluids,vanilla,round_ms,777.7193
+2,fluids,vanilla,round_cpu_ms,1445.0000
+2,fluids,vanilla,first_round_ms,1574.1335
+2,fluids,vanilla,round_ticks,301.0000
+2,fluids,vanilla,evidence,"water 16320, lava 11520"
+3,idle,vanilla,failed,"TypeError(""'<' not supported between instances of 'NoneType' and 'int'"")"
+3,idle,ferrite,ms_per_tick,0.2906
+3,idle,ferrite,flat_cpu_ms_per_tick,0.5105
+3,idle,ferrite,tps,20.0807
+3,idle,ferrite,cpu_percent_20tps,3.1663
+3,idle,ferrite,rss_mib,116.4531
+3,idle,ferrite,evidence, | 
+3,items,vanilla,ms_per_tick,14.7110
+3,items,vanilla,flat_cpu_ms_per_tick,16.0465
+3,items,vanilla,tps,19.9962
+3,items,vanilla,cpu_percent_20tps,43.1584
+3,items,vanilla,rss_mib,1188.1836
+3,items,vanilla,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+3,items,ferrite,ms_per_tick,10.7983
+3,items,ferrite,flat_cpu_ms_per_tick,19.5503
+3,items,ferrite,tps,20.0722
+3,items,ferrite,cpu_percent_20tps,29.2337
+3,items,ferrite,rss_mib,208.2930
+3,items,ferrite,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+3,mobs,vanilla,ms_per_tick,12.2367
+3,mobs,vanilla,flat_cpu_ms_per_tick,13.6213
+3,mobs,vanilla,tps,19.9962
+3,mobs,vanilla,cpu_percent_20tps,30.8274
+3,mobs,vanilla,rss_mib,1207.8320
+3,mobs,vanilla,evidence,"1024 alive, 996 moved in 3 s | 1024 alive, 283 moved in 3 s"
+3,mobs,ferrite,ms_per_tick,3.5645
+3,mobs,ferrite,flat_cpu_ms_per_tick,6.5894
+3,mobs,ferrite,tps,20.0800
+3,mobs,ferrite,cpu_percent_20tps,13.6644
+3,mobs,ferrite,rss_mib,145.3008
+3,mobs,ferrite,evidence,"1024 alive, 1018 moved in 3 s | 1024 alive, 870 moved in 3 s"
+3,night_paths,vanilla,ms_per_tick,6.0286
+3,night_paths,vanilla,flat_cpu_ms_per_tick,6.8440
+3,night_paths,vanilla,tps,19.9960
+3,night_paths,vanilla,cpu_percent_20tps,18.4130
+3,night_paths,vanilla,rss_mib,1235.5312
+3,night_paths,vanilla,evidence,"256 alive, 247 moved in 3 s | 256 alive, 256 moved in 3 s"
+3,night_paths,ferrite,ms_per_tick,1.4431
+3,night_paths,ferrite,flat_cpu_ms_per_tick,2.4614
+3,night_paths,ferrite,tps,20.0802
+3,night_paths,ferrite,cpu_percent_20tps,7.7488
+3,night_paths,ferrite,rss_mib,126.1172
+3,night_paths,ferrite,evidence,"256 alive, 180 moved in 3 s | 256 alive, 187 moved in 3 s"
+3,hoppers,vanilla,ms_per_tick,1.0099
+3,hoppers,vanilla,flat_cpu_ms_per_tick,1.0618
+3,hoppers,vanilla,tps,19.9933
+3,hoppers,vanilla,cpu_percent_20tps,6.3312
+3,hoppers,vanilla,rss_mib,1189.7305
+3,hoppers,vanilla,evidence,"6 different contents:  following block data: [{count: 50, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 14, Slot: 1b, id: ""minecraft:dirt""}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+3,hoppers,ferrite,ms_per_tick,8.3098
+3,hoppers,ferrite,flat_cpu_ms_per_tick,14.3313
+3,hoppers,ferrite,tps,20.0811
+3,hoppers,ferrite,cpu_percent_20tps,20.2477
+3,hoppers,ferrite,rss_mib,138.3242
+3,hoppers,ferrite,evidence,"7 different contents:  following block data: [{count: 51, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 13, Slot: 1b, id: ""minecraft:dirt""}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+3,redstone,vanilla,ms_per_tick,7.7573
+3,redstone,vanilla,flat_cpu_ms_per_tick,8.9683
+3,redstone,vanilla,tps,19.9973
+3,redstone,vanilla,cpu_percent_20tps,20.4972
+3,redstone,vanilla,rss_mib,1189.1289
+3,redstone,vanilla,evidence,"on in 40 looks: lamp 40, lamp 40, dust 13 | on in 40 looks: lamp 40, lamp 40, dust 11"
+3,redstone,ferrite,ms_per_tick,1.5350
+3,redstone,ferrite,flat_cpu_ms_per_tick,2.7000
+3,redstone,ferrite,tps,20.0812
+3,redstone,ferrite,cpu_percent_20tps,5.4994
+3,redstone,ferrite,rss_mib,113.6250
+3,redstone,ferrite,evidence,"on in 40 looks: lamp 40, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 39, dust 13"
+3,tnt,vanilla,round_ms,2637.0953
+3,tnt,vanilla,round_cpu_ms,3230.0000
+3,tnt,vanilla,first_round_ms,3999.1933
+3,tnt,vanilla,round_ticks,211.0000
+3,tnt,vanilla,evidence,tnt left: Test failed; hole 10896; drops 80
+3,tnt,ferrite,round_ms,1714.5663
+3,tnt,ferrite,round_cpu_ms,2920.0000
+3,tnt,ferrite,first_round_ms,1670.3530
+3,tnt,ferrite,round_ticks,202.0000
+3,tnt,ferrite,evidence,tnt left: Test failed; hole 10768; drops 787
+3,fluids,vanilla,round_ms,714.9296
+3,fluids,vanilla,round_cpu_ms,1305.0000
+3,fluids,vanilla,first_round_ms,1329.8405
+3,fluids,vanilla,round_ticks,300.0000
+3,fluids,vanilla,evidence,"water 16320, lava 11520"
+3,fluids,ferrite,round_ms,622.9061
+3,fluids,ferrite,round_cpu_ms,970.0000
+3,fluids,ferrite,first_round_ms,460.0011
+3,fluids,ferrite,round_ticks,304.0000
+3,fluids,ferrite,evidence,"water 16320, lava 11520"
+4,idle,ferrite,ms_per_tick,0.2730
+4,idle,ferrite,flat_cpu_ms_per_tick,0.4783
+4,idle,ferrite,tps,20.0815
+4,idle,ferrite,cpu_percent_20tps,2.9997
+4,idle,ferrite,rss_mib,118.2539
+4,idle,ferrite,evidence, | 
+4,idle,vanilla,failed,"TypeError(""'<' not supported between instances of 'NoneType' and 'int'"")"
+4,items,ferrite,ms_per_tick,9.6128
+4,items,ferrite,flat_cpu_ms_per_tick,17.1865
+4,items,ferrite,tps,20.0724
+4,items,ferrite,cpu_percent_20tps,26.0692
+4,items,ferrite,rss_mib,203.4922
+4,items,ferrite,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+4,items,vanilla,ms_per_tick,14.4864
+4,items,vanilla,flat_cpu_ms_per_tick,15.4881
+4,items,vanilla,tps,19.9961
+4,items,vanilla,cpu_percent_20tps,36.4096
+4,items,vanilla,rss_mib,1191.3203
+4,items,vanilla,evidence,Test passed. Count: 4096 | Test passed. Count: 4096
+4,mobs,ferrite,ms_per_tick,3.2880
+4,mobs,ferrite,flat_cpu_ms_per_tick,5.7475
+4,mobs,ferrite,tps,20.0791
+4,mobs,ferrite,cpu_percent_20tps,13.2472
+4,mobs,ferrite,rss_mib,147.6914
+4,mobs,ferrite,evidence,"1024 alive, 1021 moved in 3 s | 1024 alive, 891 moved in 3 s"
+4,mobs,vanilla,ms_per_tick,14.3531
+4,mobs,vanilla,flat_cpu_ms_per_tick,15.8521
+4,mobs,vanilla,tps,19.9968
+4,mobs,vanilla,cpu_percent_20tps,29.3286
+4,mobs,vanilla,rss_mib,1187.5430
+4,mobs,vanilla,evidence,"1024 alive, 987 moved in 3 s | 1024 alive, 257 moved in 3 s"
+4,night_paths,ferrite,ms_per_tick,1.2689
+4,night_paths,ferrite,flat_cpu_ms_per_tick,2.2236
+4,night_paths,ferrite,tps,20.0808
+4,night_paths,ferrite,cpu_percent_20tps,6.9158
+4,night_paths,ferrite,rss_mib,125.0859
+4,night_paths,ferrite,evidence,"256 alive, 182 moved in 3 s | 256 alive, 181 moved in 3 s"
+4,night_paths,vanilla,ms_per_tick,5.1011
+4,night_paths,vanilla,flat_cpu_ms_per_tick,5.9926
+4,night_paths,vanilla,tps,19.9971
+4,night_paths,vanilla,cpu_percent_20tps,16.1643
+4,night_paths,vanilla,rss_mib,1205.7266
+4,night_paths,vanilla,evidence,"256 alive, 246 moved in 3 s | 256 alive, 246 moved in 3 s"
+4,hoppers,ferrite,ms_per_tick,6.5843
+4,hoppers,ferrite,flat_cpu_ms_per_tick,11.0072
+4,hoppers,ferrite,tps,20.0815
+4,hoppers,ferrite,cpu_percent_20tps,16.7485
+4,hoppers,ferrite,rss_mib,141.5664
+4,hoppers,ferrite,evidence,"6 different contents:  following block data: [{count: 51, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 13, Slot: 1b, id: ""minecraft:dirt""}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+4,hoppers,vanilla,ms_per_tick,0.9644
+4,hoppers,vanilla,flat_cpu_ms_per_tick,1.0082
+4,hoppers,vanilla,tps,19.9967
+4,hoppers,vanilla,cpu_percent_20tps,5.4158
+4,hoppers,vanilla,rss_mib,1197.2930
+4,hoppers,vanilla,evidence,"6 different contents:  following block data: [{count: 50, Slot: 0b, id: ""minecraft:cobblestone""}, {count: 14, Slot: 1b, id: ""minecraft:dirt""}] | 1 different contents:  has the following block data: [{count: 1, Slot: 0b, id: ""minecraft:dirt""}, {count: 63, Slot: 1b, id: ""minecraft:dirt""}]"
+4,redstone,ferrite,ms_per_tick,1.4059
+4,redstone,ferrite,flat_cpu_ms_per_tick,2.3548
+4,redstone,ferrite,tps,20.0814
+4,redstone,ferrite,cpu_percent_20tps,5.3328
+4,redstone,ferrite,rss_mib,114.1016
+4,redstone,ferrite,evidence,"on in 40 looks: lamp 39, lamp 40, dust 14 | on in 40 looks: lamp 40, lamp 40, dust 13"
+4,redstone,vanilla,ms_per_tick,7.7157
+4,redstone,vanilla,flat_cpu_ms_per_tick,8.9881
+4,redstone,vanilla,tps,19.9964
+4,redstone,vanilla,cpu_percent_20tps,19.3298
+4,redstone,vanilla,rss_mib,1177.1992
+4,redstone,vanilla,evidence,"on in 40 looks: lamp 40, lamp 40, dust 13 | on in 40 looks: lamp 40, lamp 40, dust 12"
+4,tnt,ferrite,round_ms,1489.2518
+4,tnt,ferrite,round_cpu_ms,2550.0000
+4,tnt,ferrite,first_round_ms,1377.5772
+4,tnt,ferrite,round_ticks,203.0000
+4,tnt,ferrite,evidence,tnt left: Test failed; hole 10467; drops 787
+4,tnt,vanilla,round_ms,2492.8270
+4,tnt,vanilla,round_cpu_ms,2985.0000
+4,tnt,vanilla,first_round_ms,3518.4044
+4,tnt,vanilla,round_ticks,202.5000
+4,tnt,vanilla,evidence,tnt left: Test failed; hole 10830; drops 70
+4,fluids,ferrite,round_ms,577.5612
+4,fluids,ferrite,round_cpu_ms,895.0000
+4,fluids,ferrite,first_round_ms,515.0290
+4,fluids,ferrite,round_ticks,304.0000
+4,fluids,ferrite,evidence,"water 16320, lava 11520"
+4,fluids,vanilla,round_ms,756.2000
+4,fluids,vanilla,round_cpu_ms,1325.0000
+4,fluids,vanilla,first_round_ms,1422.6774
+4,fluids,vanilla,round_ticks,300.0000
+4,fluids,vanilla,evidence,"water 16320, lava 11520"

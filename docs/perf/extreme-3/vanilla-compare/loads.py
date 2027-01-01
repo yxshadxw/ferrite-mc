@@ -167,11 +167,12 @@ def once(kind, load, work):
             lab.run("tick rate 10000")
             cpu, age, began = lab.cpu(), lab.age(), time.monotonic()
             lab.run("tick unfreeze")
-            goal = 200 if load == "tnt" else 300
-            while (now := lab.age()) < age + goal:
+            goal, pause = age + (200 if load == "tnt" else 300), 0.1
+            while (now := lab.age()) < goal:
                 if time.monotonic() > began + 240:
                     raise RuntimeError("too slow")
-                time.sleep(0.002)
+                time.sleep(pause)
+                pause = 0.01
             walls.append((time.monotonic() - began) * 1000)
             cpus.append((lab.cpu() - cpu) * 1000)
             lasted.append(now - age)
