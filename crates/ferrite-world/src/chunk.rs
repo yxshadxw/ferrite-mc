@@ -1,6 +1,7 @@
 use crate::{PaletteError, PaletteKind, PalettedContainer};
 use ferrite_nbt::Compound;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BlockFlags {
@@ -220,7 +221,9 @@ pub struct Chunk {
     pub(crate) sections: Vec<ChunkSection>,
     pub(crate) heights: Box<[[u16; 256]; 6]>,
     pub block_entities: BTreeMap<(u8, i32, u8), BlockEntity>,
-    pub(crate) source: Option<Compound>,
+    /// The stored fields that the chunk does not model, written back on a save. Shared, because
+    /// every edit of a chunk copies it and none changes them.
+    pub(crate) source: Option<Arc<Compound>>,
 }
 impl Chunk {
     pub fn new(
