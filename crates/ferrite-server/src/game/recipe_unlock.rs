@@ -529,17 +529,7 @@ pub fn criteria_for_biome(biome: &str) -> Vec<String> {
 
 /// Advancement criteria completed by entering a block.
 pub fn criteria_for_block(record: &BlockRecord) -> Vec<String> {
-    let mut out = Vec::new();
-    for rule in rules().iter() {
-        for (name, criterion) in &rule.criteria {
-            if let Criterion::InBlock(wanted) = criterion
-                && wanted.matches(record.block, record.props)
-            {
-                out.push(format!("{}#{name}", rule.id));
-            }
-        }
-    }
-    out
+    rules().for_block(record)
 }
 
 /// Advancement criteria completed by the unconditioned `tick` trigger.
@@ -1840,6 +1830,7 @@ pub struct Rules {
     by_id: HashMap<String, usize>,
     on_recipe: HashMap<String, Vec<String>>,
     in_biome: HashMap<String, Vec<String>>,
+    in_block: Vec<(BlockMatch, String)>,
     on_tick: Vec<String>,
 }
 
@@ -1865,6 +1856,11 @@ impl Rules {
                 let waiting = match criterion {
                     Criterion::Recipe(recipe) => rules.on_recipe.entry(recipe.clone()).or_default(),
                     Criterion::InBiome(biome) => rules.in_biome.entry(biome.clone()).or_default(),
+                    Criterion::InBlock(wanted) => {
+                        let key = format!("{}#{name}", rule.id);
+                        rules.in_block.push((wanted.clone(), key));
+                        continue;
+                    }
                     Criterion::Ticks => &mut rules.on_tick,
                     _ => continue,
                 };
@@ -1872,6 +1868,13 @@ impl Rules {
             }
         }
         rules
+    }
+
+    fn for_block(&self, record: &BlockRecord) -> Vec<String> {
+        (self.in_block.iter())
+            .filter(|(wanted, _)| wanted.matches(record.block, record.props))
+            .map(|(_, key)| key.clone())
+            .collect()
     }
 
     fn rule(&self, id: &str) -> Option<&Rule> {
@@ -2297,6 +2300,34 @@ mod tests {
             criteria_for_block(&water)
                 .contains(&"minecraft:recipes/transportation/oak_boat#in_water".to_owned())
         );
+        // The list kept for entered blocks holds what a walk over every rule finds.
+        for block in [
+            "water",
+            "lava",
+            "air",
+            "honey_block",
+            "end_gateway",
+            "stone",
+        ] {
+            let block = format!("minecraft:{block}").leak();
+            let mut walked = Vec::new();
+            for rule in rules().iter() {
+                for (name, criterion) in &rule.criteria {
+                    if matches!(criterion, Criterion::InBlock(wanted) if wanted.matches(block, &[]))
+                    {
+                        walked.push(format!("{}#{name}", rule.id));
+                    }
+                }
+            }
+            let player = water.player;
+            let props = &[];
+            let record = BlockRecord {
+                player,
+                block,
+                props,
+            };
+            assert_eq!(criteria_for_block(&record), walked, "{block}");
+        }
     }
 
     #[test]
