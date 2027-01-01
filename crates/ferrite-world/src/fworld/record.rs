@@ -510,7 +510,9 @@ fn adjacent<'a, 'b>(
 mod tests {
     use std::collections::HashMap;
 
-    use super::super::{Fworld, SaveKind, fworld_journal_path};
+    use super::super::Fworld;
+    #[cfg(unix)]
+    use super::super::{SaveKind, fworld_journal_path};
     use super::*;
 
     const ZSTD: BlobCompression = BlobCompression::Zstd;
@@ -524,6 +526,7 @@ mod tests {
         store.chunks.keys().map(read).collect()
     }
 
+    #[cfg(unix)]
     fn ram(store: &FworldColdStore) -> usize {
         store.chunks.values().map(ColdRecord::ram_len).sum()
     }
