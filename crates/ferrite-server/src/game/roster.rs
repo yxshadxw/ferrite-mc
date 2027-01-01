@@ -197,7 +197,7 @@ mod tests {
                     _ => {}
                 }
             }
-            if pick % 97 == 0 {
+            if pick.is_multiple_of(97) {
                 (0..=KEPT_TICKS).for_each(|_| roster.tick());
                 assert!(roster.kept.is_none());
             }
