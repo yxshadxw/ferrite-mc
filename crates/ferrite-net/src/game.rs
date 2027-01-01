@@ -352,6 +352,8 @@ struct Chan {
     inner: Mutex<Inner>,
     overflow: AtomicBool,
     has_items: AtomicBool,
+    /// A [`WakeBatch`] ended: what its tick had to say to this connection is queued.
+    settled: AtomicBool,
     notify: Notify,
     senders: AtomicUsize,
     /// Number of the tags the client has, see [`crate::registry::set_tags`].
@@ -376,24 +378,37 @@ thread_local! {
 /// A tick thread is outside the runtime, so each wake-up from it goes through the runtime's
 /// shared queue: a lock and often a system call for every player, in every tick. The batch wakes
 /// them all from one task instead. Packets are queued as usual and keep their order.
+///
+/// A batch opened while this thread already holds one leaves the wake-ups to the outer one.
 #[must_use]
 pub struct WakeBatch {
-    runtime: tokio::runtime::Handle,
+    /// `None` in a nested batch.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl WakeBatch {
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
-        OWED_WAKES.with_borrow_mut(|owed| *owed = Some(Vec::new()));
-        Self { runtime }
+        let outer = OWED_WAKES.with_borrow_mut(|owed| {
+            let outer = owed.is_none();
+            owed.get_or_insert_default();
+            outer
+        });
+        Self {
+            runtime: outer.then_some(runtime),
+        }
     }
 }
 
 impl Drop for WakeBatch {
     fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
         let owed = OWED_WAKES.with_borrow_mut(Option::take).unwrap_or_default();
         if !owed.is_empty() {
-            drop(self.runtime.spawn(async move {
+            drop(runtime.spawn(async move {
                 for chan in owed {
+                    chan.settled.store(true, Ordering::Release);
                     chan.notify.notify_one();
                 }
             }));
@@ -534,6 +549,7 @@ impl OutboundSender {
             notify: Notify::new(),
             overflow: AtomicBool::new(false),
             has_items: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
         });
         (
             Self {
@@ -699,6 +715,10 @@ impl OutboundReceiver {
                 Poll::Wait => self.chan.notify.notified().await,
             }
         }
+    }
+    /// Whether a whole tick of packets woke the writer, so that it need not wait for more.
+    pub(crate) fn take_settled(&self) -> bool {
+        self.chan.settled.load(Ordering::Acquire) && self.chan.settled.swap(false, Ordering::AcqRel)
     }
     pub fn overflowed(&self) -> bool {
         self.chan.overflow.load(Ordering::Acquire)
@@ -1211,6 +1231,26 @@ mod queue_concurrency_tests {
         tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .expect("the batch must wake the writer")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_nested_wake_batch_leaves_the_wake_up_to_the_outer_one() {
+        let (tx, mut rx) = OutboundSender::channel(1024);
+        let waiting = tokio::spawn(async move { rx.next().await });
+        tokio::task::yield_now().await;
+        let outer = WakeBatch::new(tokio::runtime::Handle::current());
+        {
+            let _inner = WakeBatch::new(tokio::runtime::Handle::current());
+            tx.send(Outbound::Packet(Arc::from([1u8].as_slice())))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "the outer batch still holds it");
+        drop(outer);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the outer batch must wake the writer")
             .unwrap();
     }
 
