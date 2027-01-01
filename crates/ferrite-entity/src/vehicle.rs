@@ -10,7 +10,7 @@ use crate::physics::{self, BlockGetter};
 use crate::push::{self, Riders};
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::{allocate_id, random_uuid};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 
 /// Vanilla boat box.
@@ -259,7 +259,7 @@ pub fn new_minecart(name: &str, pos: Vec3) -> Option<EntityRecord> {
         f64::from(props.height),
     );
     apply_metadata(&mut data);
-    data.minecart = Some(MinecartState::default());
+    data.minecart = Some(Box::default());
     Some(EntityRecord {
         pos,
         vel: Vec3::ZERO,
@@ -532,8 +532,8 @@ fn touch_blocks(
     let area = area.inflate(-1.0e-5, -1.0e-5, -1.0e-5);
     let (water, lava) = physics::fluid_heights(blocks, area);
     let (mut flames, mut cactus) = (0.0_f32, false);
-    let min = [area.min.x, area.min.y, area.min.z].map(|axis| axis.floor() as i32);
-    let max = [area.max.x, area.max.y, area.max.z].map(|axis| axis.floor() as i32);
+    let min = [area.min.x, area.min.y, area.min.z].map(|axis| axis.floor_i32());
+    let max = [area.max.x, area.max.y, area.max.z].map(|axis| axis.floor_i32());
     for x in min[0]..=max[0] {
         for y in min[1]..=max[1] {
             for z in min[2]..=max[2] {
@@ -711,7 +711,7 @@ fn tick_boat(
 
 /// The blocks from the one `low` is in to the last below `high`.
 fn cells(low: f64, high: f64) -> std::ops::Range<i32> {
-    low.floor() as i32..high.ceil() as i32
+    low.floor_i32()..high.ceil_i32()
 }
 
 /// `AbstractBoat.getStatus`.
@@ -771,7 +771,7 @@ fn ground_friction(blocks: &impl BlockGetter, hull: ferrite_math::AABB) -> f32 {
         hull.min.y,
         hull.max.z,
     );
-    let wide = |low: f64, high: f64| low.floor() as i32 - 1..high.ceil() as i32 + 1;
+    let wide = |low: f64, high: f64| low.floor_i32() - 1..high.ceil_i32() + 1;
     let (xs, ys, zs) = (
         wide(sole.min.x, sole.max.x),
         wide(sole.min.y, sole.max.y),
@@ -1081,8 +1081,8 @@ struct Rail {
 }
 
 fn rail_at(blocks: &impl BlockGetter, pos: Vec3) -> Option<Rail> {
-    let (x, z) = (pos.x.floor() as i32, pos.z.floor() as i32);
-    let y = pos.y.floor() as i32;
+    let (x, z) = (pos.x.floor_i32(), pos.z.floor_i32());
+    let y = pos.y.floor_i32();
     [y - 1, y].into_iter().find_map(|y| {
         let (name, props) = ferrite_data::blocks::state(blocks.block_state(x, y, z)?)?;
         let name = name.strip_prefix("minecraft:").unwrap_or(name);
@@ -1236,10 +1236,7 @@ fn roll_on_rail(
     physics::move_entity(store, key, step, &among);
     let mut at = store.pos(key).unwrap_or(pos);
     for exit in [a, b] {
-        if exit[1] != 0
-            && at.x.floor() as i32 - bx == exit[0]
-            && at.z.floor() as i32 - bz == exit[2]
-        {
+        if exit[1] != 0 && at.x.floor_i32() - bx == exit[0] && at.z.floor_i32() - bz == exit[2] {
             at.y += f64::from(exit[1]);
             break;
         }
@@ -1274,7 +1271,7 @@ fn roll_on_rail(
         at.y = after.y;
     }
     store.set_pos(key, at);
-    let (mx, mz) = (at.x.floor() as i32 - bx, at.z.floor() as i32 - bz);
+    let (mx, mz) = (at.x.floor_i32() - bx, at.z.floor_i32() - bz);
     if mx != 0 || mz != 0 {
         let speed = vel.horizontal_distance();
         vel.x = speed * f64::from(mx);

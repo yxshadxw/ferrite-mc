@@ -6,7 +6,7 @@
 
 use crate::mob::{self, MobKind};
 use crate::{EntityKey, EntityStore, EquipmentSlot};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 
 /// `Strider.DATA_BOOST_TIME` (index 18 in 26.3).
@@ -30,7 +30,7 @@ pub const BOOST_MULTIPLIER: f64 = 1.2;
 /// Syncs strider saddle equipment from `MobState`.
 pub fn sync(store: &mut EntityStore, key: EntityKey) {
     if let Some(data) = store.data_mut(key)
-        && let Some(state) = data.mob
+        && let Some(state) = &data.mob
         && state.kind == MobKind::Strider
     {
         let saddle = state
@@ -78,7 +78,11 @@ pub fn boost(store: &mut EntityStore, key: EntityKey) -> bool {
     let Some(data) = store.data_mut(key) else {
         return false;
     };
-    if data.mob.is_none_or(|state| state.kind != MobKind::Strider) {
+    if data
+        .mob
+        .as_ref()
+        .is_none_or(|state| state.kind != MobKind::Strider)
+    {
         return false;
     }
     data.metadata
@@ -193,9 +197,9 @@ pub fn go_to_lava(
         state.special_cooldown = 200 + rng.next_int(200) as u16;
     }
     let base = [
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
+        start.x.floor_i32(),
+        start.y.floor_i32(),
+        start.z.floor_i32(),
     ];
     let is_lava = |at: [i32; 3]| {
         blocks.block_state(at[0], at[1], at[2]).is_some_and(|s| {

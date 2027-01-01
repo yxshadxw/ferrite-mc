@@ -464,7 +464,7 @@ pub fn sync_record(record: &mut ferrite_entity::EntityRecord) {
     let flags = record
         .data
         .mob
-        .as_ref()
+        .as_deref()
         .map(ferrite_entity::bee::metadata_flags)
         .unwrap_or(0);
     record.data.metadata.set(

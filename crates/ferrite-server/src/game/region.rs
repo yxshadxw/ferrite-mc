@@ -12316,7 +12316,7 @@ impl Region {
         let mut conversions = std::mem::take(&mut self.scratch_entity_keys);
         conversions.clear();
         for (&key, data) in self.entities.keys().iter().zip(self.entities.data_slice()) {
-            let Some(m) = data.mob else {
+            let Some(m) = &data.mob else {
                 continue;
             };
             match m.kind {
@@ -13834,7 +13834,7 @@ impl Region {
             .iter()
             .filter_map(|&key| {
                 let data = self.entities.data(key)?;
-                let mob = data.mob?;
+                let mob = data.mob.as_ref()?;
                 if !mob.is_dead() || mob.loot_dropped {
                     return None;
                 }
@@ -14880,7 +14880,8 @@ impl Region {
             .filter_map(|&key| {
                 let data = self.entities.data(key)?;
                 let villager = data.villager.as_ref()?;
-                let asleep = data.metadata.pose() == 2 && data.mob.is_some_and(|m| !m.is_dead());
+                let asleep =
+                    data.metadata.pose() == 2 && data.mob.as_ref().is_some_and(|m| !m.is_dead());
                 let now = villager.bed.filter(|_| asleep);
                 (now != villager.lying).then_some((key, villager.lying, now))
             })
@@ -15740,7 +15741,7 @@ impl Region {
         }
         let dragon = self.entities.keys().iter().find_map(|&key| {
             let data = self.entities.data(key)?;
-            let mob = data.mob?;
+            let mob = data.mob.as_ref()?;
             (mob.kind == ferrite_entity::mob::MobKind::EnderDragon && !mob.is_dead()).then(|| {
                 (
                     data.uuid,
@@ -15822,7 +15823,7 @@ impl Region {
             .iter()
             .filter_map(|&key| {
                 let data = self.entities.data(key)?;
-                let mob = data.mob?;
+                let mob = data.mob.as_ref()?;
                 let pos = self.entities.pos(key)?;
                 (mob.kind == ferrite_entity::mob::MobKind::Wither && !mob.is_dead()).then(|| {
                     (
@@ -17038,7 +17039,7 @@ impl Region {
             .and_then(|key| self.entities.data(key))
             .map(|data| {
                 (
-                    data.mob,
+                    data.mob.as_deref().copied(),
                     data.metadata.revision(),
                     data.equipment.revision(),
                 )
@@ -18295,7 +18296,7 @@ impl Region {
         let Some(data) = self.entities.data(key) else {
             return false;
         };
-        let Some(state) = data.mob.filter(|state| !state.is_dead()) else {
+        let Some(state) = data.mob.as_ref().filter(|state| !state.is_dead()) else {
             return false;
         };
         let Some(mut filled) = ferrite_entity::bucket::bucket_for(state.kind)
@@ -19117,8 +19118,10 @@ impl Region {
             .filter(|sitting| sitting.uuid == uuid);
         let seated = match live.filter(|_| moving.is_none()) {
             Some(key) => {
-                let state = self.entities.data(key).and_then(|data| data.mob);
-                let Some(state) = state.filter(|s| s.kind == MobKind::Parrot && !s.is_dead())
+                let state = mob::state(&self.entities, key);
+                let Some(owner) = state
+                    .filter(|s| s.kind == MobKind::Parrot && !s.is_dead())
+                    .map(|s| s.owner)
                 else {
                     return changes;
                 };
@@ -19126,7 +19129,7 @@ impl Region {
                 ShoulderParrot {
                     uuid,
                     variant: 0,
-                    owner: state.owner,
+                    owner,
                 }
             }
             None => moving.unwrap_or(ShoulderParrot {
@@ -19742,7 +19745,7 @@ impl Region {
         let Some(data) = self.entities.data(key) else {
             return false;
         };
-        let Some(state) = data.mob else {
+        let Some(state) = &data.mob else {
             return false;
         };
         if state.kind != ferrite_entity::mob::MobKind::Allay || state.is_dead() {
@@ -19751,11 +19754,7 @@ impl Region {
         if held.is_empty() || held == "minecraft:air" {
             return false;
         }
-        if data
-            .allay
-            .as_ref()
-            .is_some_and(ferrite_entity::allay::AllayState::has_errand)
-        {
+        if data.allay.as_ref().is_some_and(|allay| allay.has_errand()) {
             return false;
         }
         let Some(p) = self.players.get(&uuid) else {
@@ -19768,7 +19767,7 @@ impl Region {
         stack.count = 1;
         let given = ferrite_entity::allay::AllayState::given(&stack);
         if let Some(data) = self.entities.data_mut(key) {
-            data.allay = Some(given);
+            data.allay = Some(Box::new(given));
             if let Some(state) = data.mob.as_mut() {
                 state.owner = Some(uuid);
             }
@@ -20762,7 +20761,7 @@ impl Region {
                 if ferrite_entity::arrow::deflect(&mut self.entities, key, look, uuid) {
                     continue;
                 }
-                let mob_kind = self.entities.data(key).and_then(|d| d.mob).map(|m| m.kind);
+                let mob_kind = mob::state(&self.entities, key).map(|m| m.kind);
                 let aquatic_or_wet = mob_kind.is_some_and(mob::MobKind::is_aquatic)
                     || ctx
                         .state
@@ -20779,7 +20778,7 @@ impl Region {
                 if let Some(dragon) = self
                     .entities
                     .data(key)
-                    .and_then(|data| data.mob)
+                    .and_then(|data| data.mob.as_ref())
                     .filter(|mob| mob.kind == mob::MobKind::EnderDragon)
                 {
                     let yaw = self.entities.data(key).map_or(0.0, |data| data.yaw);
@@ -22228,7 +22227,7 @@ impl Region {
             .iter()
             .filter_map(|&key| {
                 let data = self.entities.data(key)?;
-                let mob = data.mob?;
+                let mob = data.mob.as_ref()?;
                 if mob.kind != mob::MobKind::EnderDragon || mob.is_dead() {
                     return None;
                 }
@@ -30559,7 +30558,7 @@ impl Region {
             .filter(|&key| {
                 self.entities
                     .data(key)
-                    .and_then(|data| data.mob)
+                    .and_then(|data| data.mob.as_ref())
                     .is_some_and(|mob| mob.kind == MobKind::Bee)
             })
             .collect();
@@ -30567,7 +30566,7 @@ impl Region {
             let Some(pos) = self.entities.pos(key) else {
                 continue;
             };
-            let Some(mut state) = self.entities.data(key).and_then(|data| data.mob) else {
+            let Some(mut state) = mob::state(&self.entities, key).copied() else {
                 continue;
             };
             if state.stay_out_of_hive > 0 {
@@ -34669,7 +34668,7 @@ mod tests {
             .keys()
             .iter()
             .filter_map(|&key| region.entities.data(key))
-            .filter(|data| data.mob.is_some_and(|m| m.kind == MobKind::Parrot))
+            .filter(|data| data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Parrot))
             .map(|data| data.uuid)
             .collect()
     }
@@ -34788,7 +34787,7 @@ mod tests {
                 .id,
         );
         let data = region.entities.data(key.unwrap()).unwrap();
-        let state = data.mob.unwrap();
+        let state = data.mob.as_ref().unwrap();
         assert_eq!((state.owner, state.sitting), (Some(player), true));
         assert_eq!(region.entities.pos(key.unwrap()), Some(FEET));
         // Releasing an empty shoulder does nothing.
@@ -39931,10 +39930,9 @@ mod tests {
             st.can_break_doors = true;
             st.door_pos = Some([6, 65, 4]);
             st.door_ticks = 42;
-            st.path[0] = [5, 65, 4];
-            st.path[1] = [6, 65, 4];
             st.path_len = 2;
         }
+        zom.data.path = vec![[5, 65, 4], [6, 65, 4]];
 
         let mut vil = mob::new_mob(
             MobKind::Villager,
@@ -39944,12 +39942,11 @@ mod tests {
         let v_uuid = vil.data.uuid;
         if let Some(st) = vil.data.mob.as_mut() {
             st.opened_door = Some([258, 65, 4]);
-            st.path[0] = [259, 65, 4];
-            st.path[1] = [261, 65, 4];
             st.path_len = 2;
             st.path_index = 1;
             st.path_timer = 13;
         }
+        vil.data.path = vec![[259, 65, 4], [261, 65, 4]];
 
         let mut skel = mob::new_mob(
             MobKind::Skeleton,
@@ -39979,6 +39976,7 @@ mod tests {
         assert_eq!(vs.path_len, 2);
         assert_eq!(vs.path_index, 1);
         assert_eq!(vs.path_timer, 13);
+        assert_eq!(east.entities.path(ek_vil), [[259, 65, 4], [261, 65, 4]]);
 
         let ek_skel = east
             .entities
@@ -40491,7 +40489,7 @@ mod tests {
                 entities.keys().iter().copied().find_map(|k| {
                     let d = entities.data(k)?;
                     (d.uuid == piglin_uuid).then(|| {
-                        let s = d.mob.unwrap();
+                        let s = d.mob.as_ref().unwrap();
                         (s.target, s.crossbow_state)
                     })
                 })
@@ -44413,7 +44411,7 @@ mod sapling_growth_tests {
         let stack = ferrite_item::ItemStack::from_name("minecraft:dirt").unwrap();
         // An allay only works while it has an errand.
         region.entities.data_mut(allay_key).unwrap().allay =
-            Some(ferrite_entity::allay::AllayState::given(&stack));
+            Some(Box::new(ferrite_entity::allay::AllayState::given(&stack)));
         let item = item::new_item_stack(
             ferrite_math::Vec3::new(1.5, 100.0, 0.5),
             ferrite_math::Vec3::ZERO,
@@ -44475,7 +44473,7 @@ mod sapling_growth_tests {
         let cake = ferrite_item::ItemStack::from_name("minecraft:cake").unwrap();
         let mut state = ferrite_entity::allay::AllayState::given(&cake);
         state.add(cake);
-        region.entities.data_mut(key).unwrap().allay = Some(state);
+        region.entities.data_mut(key).unwrap().allay = Some(Box::new(state));
         region.hear_note_block([3, 99, 0]);
         let blocks = TickBlocks {
             source: Some(&source),
@@ -44534,7 +44532,7 @@ mod sapling_growth_tests {
         let dirt = ferrite_item::ItemStack::from_name("minecraft:dirt").unwrap();
         let mut state = ferrite_entity::allay::AllayState::given(&dirt);
         state.add(dirt);
-        region.entities.data_mut(key).unwrap().allay = Some(state);
+        region.entities.data_mut(key).unwrap().allay = Some(Box::new(state));
         region.hear_note_block([3, 99, 0]);
         let blocks = TickBlocks {
             source: Some(&source),

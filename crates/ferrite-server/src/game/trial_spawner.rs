@@ -631,7 +631,7 @@ fn has_living_mob(store: &EntityStore, spawned: &[Uuid]) -> bool {
             && store
                 .flags(key)
                 .is_none_or(|flags| !flags.has(Flags::REMOVED))
-            && data.mob.is_some_and(|state| !state.is_dead())
+            && data.mob.as_ref().is_some_and(|state| !state.is_dead())
     })
 }
 

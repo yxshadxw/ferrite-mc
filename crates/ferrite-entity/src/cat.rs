@@ -6,7 +6,7 @@ use crate::mob::{self, MobKind};
 use crate::physics::BlockGetter;
 use crate::rng::Rng;
 use crate::{EntityKey, EntityStore};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use uuid::Uuid;
 
 /// Vanilla `Cat$CatRelaxOnOwnerGoal`/`CatLieOnBlockGoal` move speed (`1.1`).
@@ -96,11 +96,7 @@ fn nearest(
     vertical: i32,
     check: impl Fn([i32; 3]) -> bool,
 ) -> Option<[i32; 3]> {
-    let (bx, by, bz) = (
-        from.x.floor() as i32,
-        from.y.floor() as i32,
-        from.z.floor() as i32,
-    );
+    let (bx, by, bz) = (from.x.floor_i32(), from.y.floor_i32(), from.z.floor_i32());
     let mut best: Option<(f64, [i32; 3])> = None;
     for dy in -vertical..=vertical {
         for dx in -range..=range {
@@ -187,7 +183,7 @@ pub fn tick_high(
                 !space_occupied(
                     store,
                     key,
-                    [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32],
+                    [p.x.floor_i32(), p.y.floor_i32(), p.z.floor_i32()],
                 )
             });
             if !owner_asleep || !bed_free {
@@ -254,7 +250,7 @@ pub fn tick_high(
         && let Some(p) = owner_pos
         && start.distance_to_sqr(p) <= 100.0
     {
-        let bed = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+        let bed = [p.x.floor_i32(), p.y.floor_i32(), p.z.floor_i32()];
         let on_lie_block = block_name(blocks, bed).is_some_and(|(name, _)| {
             ferrite_data::tags::contains("block", "cats_can_lie_on", name)
         });

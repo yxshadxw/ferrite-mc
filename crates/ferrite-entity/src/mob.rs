@@ -12,7 +12,7 @@ use crate::id::{EntityKey, allocate_id, random_uuid};
 use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use ferrite_data::entity_props::{self, EntityProps};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use ferrite_protocol::packets::play::MetaValue;
 
 /// Ticks a mob ignores further hits after being hurt (vanilla `invulnerableTime / 2`).
@@ -1198,8 +1198,7 @@ pub struct MobState {
     pub last_hurt: f32,
     /// Ticks until a chicken lays its next egg (`Chicken.eggTime`); zero for other kinds.
     pub egg_time: u32,
-    /// Path waypoints as block positions (`PathNavigation.getPath`).
-    pub path: [[i32; 3]; crate::path::MAX_PATH],
+    /// How many waypoints of [`crate::EntityData::path`] are in use.
     pub path_len: u8,
     pub path_index: u8,
     /// Ticks until the path is recomputed.
@@ -1586,7 +1585,6 @@ impl MobState {
             aggressive: false,
             last_hurt: 0.0,
             egg_time: 0,
-            path: [[0; 3]; crate::path::MAX_PATH],
             path_len: 0,
             path_index: 0,
             path_timer: 0,
@@ -1776,17 +1774,13 @@ pub fn new_mob_with_difficulty(
         f64::from(props.height),
     );
     data.yaw = rng.next_f32() * 360.0;
-    data.mob = Some(MobState::new(kind));
+    data.mob = Some(Box::new(MobState::new(kind)));
     data.metadata.define_mob(kind);
     if kind == MobKind::Turtle
         && let Some(mob) = data.mob.as_mut()
     {
         // `Turtle.finalizeSpawn`: the spawn block is the home position.
-        mob.home = Some([
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
-        ]);
+        mob.home = Some([pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()]);
     }
     if kind == MobKind::Panda {
         // `Panda.finalizeSpawn`: both genes are drawn from `Gene.getRandom`.
@@ -1823,7 +1817,7 @@ pub fn new_mob_with_difficulty(
         // `ZombieVillager.initializeZombieVillagerData`
         let professions = crate::villager::Profession::ALL;
         state.profession = professions[rng.next_int(professions.len() as i32) as usize];
-        data.villager = Some(state);
+        data.villager = Some(Box::new(state));
     }
     if kind == MobKind::Sheep
         && let Some(mob) = data.mob.as_mut()
@@ -1913,7 +1907,7 @@ pub fn new_mob_with_difficulty(
             crate::villager::VillagerType::Plains,
             [pos.x, pos.y, pos.z],
         );
-        data.villager = Some(state);
+        data.villager = Some(Box::new(state));
         data.piglin_inventory = Some(crate::piglin::PiglinInventory::new());
     }
     if kind == MobKind::WanderingTrader {
@@ -1922,7 +1916,7 @@ pub fn new_mob_with_difficulty(
             [pos.x, pos.y, pos.z],
         );
         state.draft_trader_offers(data.uuid);
-        data.villager = Some(state);
+        data.villager = Some(Box::new(state));
     }
     if kind == MobKind::Piglin {
         data.piglin_inventory = Some(crate::piglin::PiglinInventory::new());
@@ -2004,12 +1998,12 @@ pub fn new_mob_with_difficulty(
 
 /// Living state of an entity, if it is a mob.
 pub fn state(store: &EntityStore, key: EntityKey) -> Option<&MobState> {
-    store.data(key)?.mob.as_ref()
+    store.data(key)?.mob.as_deref()
 }
 
 /// Mutable living state of an entity, if it is a mob.
 pub fn state_mut(store: &mut EntityStore, key: EntityKey) -> Option<&mut MobState> {
-    store.data_mut(key)?.mob.as_mut()
+    store.data_mut(key)?.mob.as_deref_mut()
 }
 
 /// Sets one of the six equipment slots (`0..6`: main hand, off hand, feet, legs, chest, head)
@@ -2058,7 +2052,7 @@ pub fn sync_zombie_metadata(metadata: &mut crate::Metadata, state: &MobState) {
 pub fn sync_state_metadata(data: &mut EntityData) {
     use ferrite_protocol::packets::play::MetaValue;
     data.metadata.set_custom_name(data.custom_name.as_deref());
-    let Some(state) = data.mob else {
+    let Some(state) = &data.mob else {
         // Every projectile carries `ArrowState`, but only arrows and tridents have the flag byte:
         // on thrown items index 8 is the item stack, and a byte there disconnects the client.
         if let Some(arrow) = data.arrow
@@ -2114,7 +2108,7 @@ pub fn sync_state_metadata(data: &mut EntityData) {
     }
     match state.kind {
         MobKind::ZombieVillager => {
-            sync_zombie_metadata(&mut data.metadata, &state);
+            sync_zombie_metadata(&mut data.metadata, state);
             data.metadata.set(
                 ZOMBIE_VILLAGER_CONVERTING_INDEX,
                 MetaValue::Boolean(state.special_timer > 0),
@@ -2130,11 +2124,11 @@ pub fn sync_state_metadata(data: &mut EntityData) {
                 );
             }
         }
-        k if k.is_zombie_like() => sync_zombie_metadata(&mut data.metadata, &state),
+        k if k.is_zombie_like() => sync_zombie_metadata(&mut data.metadata, state),
         MobKind::EnderDragon => {
             crate::dragon::sync_metadata(&mut data.metadata, state.dragon_phase)
         }
-        MobKind::Sheep => crate::sheep::write_metadata(&mut data.metadata, &state),
+        MobKind::Sheep => crate::sheep::write_metadata(&mut data.metadata, state),
         MobKind::Creeper => {
             data.metadata.set(
                 crate::creeper::SWELL_DIR_INDEX,
@@ -2348,7 +2342,7 @@ pub fn sync_state_metadata(data: &mut EntityData) {
                 MetaValue::ChickenVariant(v),
             );
         }
-        MobKind::Turtle => crate::turtle::sync_metadata(&mut data.metadata, &state),
+        MobKind::Turtle => crate::turtle::sync_metadata(&mut data.metadata, state),
         MobKind::Hoglin => {
             data.metadata.set(
                 crate::metadata::hoglin::IMMUNE_TO_ZOMBIFICATION,
@@ -2411,8 +2405,8 @@ pub fn sync_state_metadata(data: &mut EntityData) {
                 );
             }
         }
-        k if k.is_tameable() => crate::tame::write_metadata(&mut data.metadata, &state),
-        k if k.is_equine() => crate::horse::write_metadata(&mut data.metadata, &state),
+        k if k.is_tameable() => crate::tame::write_metadata(&mut data.metadata, state),
+        k if k.is_equine() => crate::horse::write_metadata(&mut data.metadata, state),
         _ => {}
     }
     crate::variant::sync_sound_metadata(&mut data.metadata, state.kind, state.sound_variant);
@@ -3396,7 +3390,7 @@ pub fn record_damage(store: &mut EntityStore, key: EntityKey, damage: LastDamage
 pub fn kind_of_uuid(store: &EntityStore, uuid: uuid::Uuid) -> Option<MobKind> {
     store.keys().iter().find_map(|&key| {
         let data = store.data(key)?;
-        (data.uuid == uuid).then_some(data.mob?.kind)
+        (data.uuid == uuid).then_some(data.mob.as_ref()?.kind)
     })
 }
 
@@ -3463,12 +3457,16 @@ pub fn knockback_with(
     // Combine base mob knockback resistance (`IronGolem`/`Warden`/`Shulker`/`Ravager`/
     // `Hoglin`/`Zoglin`), `SulfurCube` absorbed resistance, and worn Netherite armor (+0.1 each).
     let resistance = store.data(key).map_or(0.0, |data| {
-        let base = data.mob.map_or(0.0, |mob| {
+        let base = data.mob.as_ref().map_or(0.0, |mob| {
             mob.tuned
                 .knockback_resistance
                 .unwrap_or_else(|| mob.kind.knockback_resistance())
         });
-        let sulfur = if data.mob.is_some_and(|mob| mob.kind == MobKind::SulfurCube) {
+        let sulfur = if data
+            .mob
+            .as_ref()
+            .is_some_and(|mob| mob.kind == MobKind::SulfurCube)
+        {
             crate::sulfur::knockback_resistance(&data.absorbed)
         } else {
             0.0
@@ -3617,7 +3615,7 @@ pub fn tick_clock(store: &mut EntityStore, key: EntityKey) {
     }
     if burn {
         let fire_immune = store.data(key).is_some_and(|d| {
-            d.mob.is_some_and(|m| m.kind.is_fire_immune()) || d.effects.fire_resistance()
+            d.mob.as_ref().is_some_and(|m| m.kind.is_fire_immune()) || d.effects.fire_resistance()
         });
         if !fire_immune {
             if let Some(mob) = state_mut(store, key)
@@ -4633,7 +4631,10 @@ mod tests {
         );
 
         let converted = store.data(key).unwrap();
-        assert_eq!(converted.mob.unwrap().kind, MobKind::ZombifiedPiglin);
+        assert_eq!(
+            converted.mob.as_ref().unwrap().kind,
+            MobKind::ZombifiedPiglin
+        );
         assert!(converted.piglin_inventory.is_none());
         assert_eq!(converted.custom_name.as_deref(), Some("Barterer"));
         assert!(converted.effects.has(crate::effect::Effect::Nausea));

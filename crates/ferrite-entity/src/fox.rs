@@ -13,7 +13,7 @@ use crate::ai::{MELEE_COOLDOWN, Target};
 use crate::mob::{self, MobKind};
 use crate::physics::BlockGetter;
 use crate::store::EntityStore;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 use uuid::Uuid;
 
 /// Prey detection range for a fox.
@@ -212,9 +212,9 @@ pub fn tick_fox_with_sneaking(
 
 /// Finds a harvestable `minecraft:sweet_berry_bush` (`age >= 2`) adjacent to the fox.
 pub fn find_sweet_berry_bush(blocks: &impl BlockGetter, start: Vec3) -> Option<[i32; 3]> {
-    let bx = start.x.floor() as i32;
-    let by = start.y.floor() as i32;
-    let bz = start.z.floor() as i32;
+    let bx = start.x.floor_i32();
+    let by = start.y.floor_i32();
+    let bz = start.z.floor_i32();
     for dx in -1..=1 {
         for dy in 0..=1 {
             for dz in -1..=1 {
@@ -238,9 +238,9 @@ pub fn find_sweet_berry_bush(blocks: &impl BlockGetter, start: Vec3) -> Option<[
 
 /// Returns true if the block beneath `pos` is a snow block or snow layer (`FoxPounceGoal` faceplant).
 pub fn in_snow_at(blocks: &impl BlockGetter, pos: Vec3) -> bool {
-    let bx = pos.x.floor() as i32;
-    let by = pos.y.floor() as i32;
-    let bz = pos.z.floor() as i32;
+    let bx = pos.x.floor_i32();
+    let by = pos.y.floor_i32();
+    let bz = pos.z.floor_i32();
     [by, by - 1].into_iter().any(|y| {
         blocks
             .block_state(bx, y, bz)
@@ -535,9 +535,9 @@ pub fn seek_shelter(
         return None;
     }
     let here = [
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
+        start.x.floor_i32(),
+        start.y.floor_i32(),
+        start.z.floor_i32(),
     ];
     if let Some(shade) = state.shade_pos {
         let close = (shade[0] - here[0]).abs() <= 1

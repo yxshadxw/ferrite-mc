@@ -26,12 +26,12 @@ use crate::metadata::Metadata;
 use crate::mob::{MobKind, MobState};
 use crate::tracker::TrackerState;
 use crate::villager::VillagerState;
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use ferrite_protocol::{
     Encode,
     packets::play::{MetaEntry, MetaValue},
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Chunk shift of a region section, matching `ferrite_region::Regionizer::default()`.
@@ -97,12 +97,17 @@ pub struct EntityData {
     pub item: Option<ItemState>,
     /// Arrow state, for `minecraft:arrow`.
     pub arrow: Option<ArrowState>,
-    /// Living state, for the modelled mobs.
-    pub mob: Option<MobState>,
+    /// Living state, for the modelled mobs. Boxed because it is over three kilobytes, which every
+    /// item, arrow and orb would carry otherwise, here and in its command snapshot.
+    pub mob: Option<Box<MobState>>,
+    /// Path waypoints of a mob as block positions (`PathNavigation.getPath`), of which
+    /// [`MobState::path_len`] are in use. Saves and commands never read them, so they stay out of
+    /// the state that every publish copies.
+    pub path: Vec<[i32; 3]>,
     /// Experience-orb state, for `minecraft:experience_orb`.
     pub orb: Option<OrbState>,
     /// Trade and profession state, for `minecraft:villager`.
-    pub villager: Option<VillagerState>,
+    pub villager: Option<Box<VillagerState>>,
     /// Fishing bobber state, for `minecraft:fishing_bobber`. Vanilla never saves bobbers.
     pub bobber: Option<crate::bobber::BobberState>,
     /// The `data` field of the spawn packet; a bobber sends its owner's network id.
@@ -135,11 +140,11 @@ pub struct EntityData {
     pub piglin_inventory: Option<crate::piglin::PiglinInventory>,
     /// Delivery state for `minecraft:allay`: the item it was given, its cargo and the pickup
     /// cooldown.
-    pub allay: Option<crate::allay::AllayState>,
+    pub allay: Option<Box<crate::allay::AllayState>>,
     /// Stacks a sulfur cube absorbed (`SulfurCube` contents), dropped when it dies.
     pub absorbed: Vec<ferrite_item::ItemStack>,
     /// Functional minecart state: furnace fuel/push, spawner NBT and command block NBT.
-    pub minecart: Option<crate::vehicle::MinecartState>,
+    pub minecart: Option<Box<crate::vehicle::MinecartState>>,
     /// `Entity.remainingFireTicks` of a vehicle; mobs keep theirs in their own state.
     pub burning: i32,
     /// `Entity.stuckSpeedMultiplier`: how much of its next step a web leaves it.
@@ -147,7 +152,7 @@ pub struct EntityData {
     /// The last paddle input a client sent for a boat.
     pub boat: Option<crate::vehicle::BoatState>,
     /// Scoreboard tags (`/tag`), which entity selectors match with `tag=`.
-    pub tags: BTreeSet<String>,
+    pub tags: crate::Tags,
     /// Saved fields of the vanilla layout that nothing here simulates. They are kept so that a
     /// save, `/data` and `/summon` lose nothing; empty for most entities.
     pub extra: ferrite_nbt::Compound,
@@ -207,6 +212,7 @@ impl EntityData {
             item: None,
             arrow: None,
             mob: None,
+            path: Vec::new(),
             orb: None,
             villager: None,
             bobber: None,
@@ -230,7 +236,7 @@ impl EntityData {
             burning: 0,
             stuck: Vec3::ZERO,
             boat: None,
-            tags: BTreeSet::new(),
+            tags: crate::Tags::default(),
             extra: ferrite_nbt::Compound::new(),
             cell: Cell::new(0, 0, 0),
             home: (0, 0),
@@ -238,7 +244,7 @@ impl EntityData {
     }
 
     /// Clones persistent entity state for command NBT snapshots without copying transient
-    /// network tracking pairings (`seen_by`).
+    /// network tracking pairings (`seen_by`) or the path being walked.
     pub fn clone_for_snapshot(&self) -> Self {
         Self {
             id: self.id,
@@ -254,7 +260,8 @@ impl EntityData {
             tracker: TrackerState::default(),
             item: self.item.clone(),
             arrow: self.arrow,
-            mob: self.mob,
+            mob: self.mob.clone(),
+            path: Vec::new(),
             orb: self.orb,
             villager: self.villager.clone(),
             bobber: self.bobber,
@@ -286,13 +293,15 @@ impl EntityData {
     }
 
     /// Takes over the state of `other`, a changed copy of this entity, but stays the same entity:
-    /// its ids, its viewers and its place in the store remain. Viewers get every synched value
-    /// that differs.
+    /// its ids, its viewers, the path it walks and its place in the store remain. Viewers get
+    /// every synched value that differs.
     pub fn replace_state(&mut self, other: Self) {
         let old = std::mem::replace(self, other);
         self.id = old.id;
         self.uuid = old.uuid;
         self.tracker = old.tracker;
+        // A snapshot says how far along the path the mob is, but leaves the path itself out.
+        self.path = old.path;
         self.cell = old.cell;
         self.home = old.home;
         let new = std::mem::replace(&mut self.metadata, old.metadata);
@@ -331,7 +340,7 @@ impl EntityRecord {
 
 /// The chunk containing a position.
 pub fn chunk_of(pos: Vec3) -> (i32, i32) {
-    ((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4)
+    ((pos.x.floor_i32()) >> 4, (pos.z.floor_i32()) >> 4)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -407,7 +416,11 @@ impl CategoryCounts {
         if data.kind == crate::fangs::fangs_type() {
             apply(&mut self.fangs);
         }
-        if data.mob.is_some_and(|m| m.kind == MobKind::EnderDragon) {
+        if data
+            .mob
+            .as_ref()
+            .is_some_and(|m| m.kind == MobKind::EnderDragon)
+        {
             apply(&mut self.dragons);
         }
     }
@@ -894,6 +907,11 @@ impl EntityStore {
         self.dense(key).map(|i| &self.data[i])
     }
 
+    /// The waypoints a mob walks along; empty for anything else.
+    pub fn path(&self, key: EntityKey) -> &[[i32; 3]] {
+        self.data(key).map_or(&[], |data| &data.path)
+    }
+
     #[inline]
     pub fn data_at(&self, dense: usize) -> &EntityData {
         &self.data[dense]
@@ -1112,6 +1130,27 @@ mod tests {
             flags: Flags::default(),
             data: EntityData::new(allocate_id(), random_uuid(), 71, 0.25, 0.25),
         }
+    }
+
+    #[test]
+    fn a_snapshot_leaves_the_path_out_and_writing_it_back_keeps_the_path() {
+        let waypoints = vec![[1, 64, 0], [2, 64, 0], [3, 64, 0]];
+        let mut mob = crate::mob::new_mob(
+            MobKind::Zombie,
+            Vec3::new(0.5, 64.0, 0.5),
+            &mut crate::Rng::new(1),
+        );
+        mob.data.path.clone_from(&waypoints);
+        let state = mob.data.mob.as_mut().unwrap();
+        (state.path_len, state.path_index) = (3, 1);
+
+        let snapshot = mob.data.clone_for_snapshot();
+        assert!(snapshot.path.is_empty());
+        mob.data.replace_state(snapshot);
+        // Without its path the mob would walk towards the world origin.
+        assert_eq!(mob.data.path, waypoints);
+        let state = mob.data.mob.as_ref().unwrap();
+        assert_eq!((state.path_len, state.path_index), (3, 1));
     }
 
     #[test]

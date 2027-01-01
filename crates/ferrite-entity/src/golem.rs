@@ -16,7 +16,7 @@ use crate::mob::{self, MobKind};
 use crate::physics::BlockGetter;
 use crate::rng::Rng;
 use crate::store::EntityStore;
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// `SnowGolem` `RangedAttackGoal(this, 1.25, 20, 10.0F)`.
 pub const SNOW_GOLEM_RANGE: f64 = 10.0;
@@ -74,11 +74,11 @@ pub fn iron_golem_damage(base: f32, rng: &mut Rng) -> f32 {
 /// place a snow layer (`x ± 0.25`, `y`, `z ± 0.25`).
 pub fn snow_trail_positions(pos: Vec3) -> Vec<[i32; 3]> {
     let mut out = Vec::with_capacity(4);
-    let y = pos.y.floor() as i32;
+    let y = pos.y.floor_i32();
     for i in 0..4 {
         let ox = if i % 2 == 0 { 0.25 } else { -0.25 };
         let oz = if (i / 2) % 2 == 0 { 0.25 } else { -0.25 };
-        let candidate = [(pos.x + ox).floor() as i32, y, (pos.z + oz).floor() as i32];
+        let candidate = [(pos.x + ox).floor_i32(), y, (pos.z + oz).floor_i32()];
         if !out.contains(&candidate) {
             out.push(candidate);
         }

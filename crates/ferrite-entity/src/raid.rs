@@ -11,6 +11,7 @@
 //! the 26.3 jar. Every raider spawned this way still uses the ordinary mob AI.
 
 use crate::mob::MobKind;
+use ferrite_math::FloorInt;
 
 /// Bad Omen lasts this long when a player kills a raid captain (`Raids` gives 120000 ticks).
 pub const BAD_OMEN_DURATION: i32 = 120_000;
@@ -387,9 +388,9 @@ const POI_REACHED_SQR: f64 = 3.0 * 3.0;
 /// The 4-block cell of a point of interest, hashed for the visited list.
 fn cell(pos: ferrite_math::Vec3) -> u32 {
     let (x, y, z) = (
-        (pos.x.floor() as i32) >> 2,
-        (pos.y.floor() as i32) >> 2,
-        (pos.z.floor() as i32) >> 2,
+        (pos.x.floor_i32()) >> 2,
+        (pos.y.floor_i32()) >> 2,
+        (pos.z.floor_i32()) >> 2,
     );
     (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ z.wrapping_mul(83_492_791)) as u32
 }
@@ -479,11 +480,7 @@ pub fn move_through_village(
         return None;
     }
     let pos = candidates[rng.next_int(candidates.len() as i32) as usize];
-    let poi = [
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    ];
+    let poi = [pos.x.floor_i32(), pos.y.floor_i32(), pos.z.floor_i32()];
     if let Some(state) = crate::mob::state_mut(store, key) {
         state.raid_poi = Some(poi);
     }

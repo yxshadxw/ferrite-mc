@@ -368,9 +368,9 @@ pub(crate) fn write_metadata(metadata: &mut Metadata, state: &MobState) {
 
 fn sync(store: &mut EntityStore, key: EntityKey) {
     if let Some(data) = store.data_mut(key)
-        && let Some(state) = data.mob
+        && let Some(state) = &data.mob
     {
-        write_metadata(&mut data.metadata, &state);
+        write_metadata(&mut data.metadata, state);
     }
 }
 

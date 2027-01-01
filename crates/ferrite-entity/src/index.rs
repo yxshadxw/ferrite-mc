@@ -7,7 +7,7 @@
 //! a neighbouring section.
 
 use crate::id::EntityKey;
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 type FastMap<K, V> = ferrite_math::fx::FxMap<K, V>;
 
 /// Blocks a query is widened by, so entities up to this far outside their own section are
@@ -30,9 +30,9 @@ impl Cell {
     /// The section containing a position.
     pub fn containing(pos: Vec3) -> Self {
         Self::new(
-            (pos.x.floor() as i32) >> 4,
-            (pos.y.floor() as i32) >> 4,
-            (pos.z.floor() as i32) >> 4,
+            (pos.x.floor_i32()) >> 4,
+            (pos.y.floor_i32()) >> 4,
+            (pos.z.floor_i32()) >> 4,
         )
     }
 
@@ -104,8 +104,8 @@ impl SectionIndex {
     /// Calls `f` for every entity listed in a section that `area`, widened by
     /// [`QUERY_MARGIN`], touches. Callers filter by the entity's own box.
     pub fn for_each_near(&self, area: AABB, mut f: impl FnMut(EntityKey)) {
-        let min = |v: f64| ((v - QUERY_MARGIN).floor() as i32) >> 4;
-        let max = |v: f64| ((v + QUERY_MARGIN).floor() as i32) >> 4;
+        let min = |v: f64| ((v - QUERY_MARGIN).floor_i32()) >> 4;
+        let max = |v: f64| ((v + QUERY_MARGIN).floor_i32()) >> 4;
         let (x0, x1) = (min(area.min.x), max(area.max.x));
         let (y0, y1) = (min(area.min.y), max(area.max.y));
         let (z0, z1) = (min(area.min.z), max(area.max.z));

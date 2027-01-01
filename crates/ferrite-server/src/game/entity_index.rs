@@ -11,7 +11,6 @@ use super::fx::{FxMap, FxSet};
 /// The UUIDs one region has published into the index.
 pub type OwnedSet = FxSet<Uuid>;
 use ferrite_entity::{EntityStore, Flags};
-use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// One entity as entity selectors see it. `tags` are the entity's `/tag` names.
@@ -26,7 +25,7 @@ pub struct CommandEntity {
     pub pitch: f32,
     /// The dimension whose region published this snapshot entry.
     pub dimension: super::Dimension,
-    pub tags: BTreeSet<String>,
+    pub tags: ferrite_entity::Tags,
     /// Custom name from NBT/metadata, when the entity has one.
     pub custom_name: Option<String>,
     /// What names it when it has no custom name.
@@ -617,7 +616,7 @@ impl EntityIndex {
                 snap.data.pitch = data.pitch;
                 snap.data.head_yaw = data.head_yaw;
                 snap.data.tick_count = data.tick_count;
-                snap.data.mob = data.mob;
+                snap.data.mob.clone_from(&data.mob);
                 snap.data.arrow = data.arrow;
                 snap.data.orb = data.orb;
                 snap.data.bobber = data.bobber;
@@ -1081,5 +1080,133 @@ mod tests {
             None,
             "forgotten with the entity"
         );
+    }
+
+    /// A store with the kinds of entity that publish different parts of their state.
+    fn mixed_store(rng: &mut ferrite_entity::Rng) -> EntityStore {
+        use ferrite_entity::mob::{MobKind, new_mob};
+        use ferrite_protocol::packets::play::ItemStack;
+        let mut store = EntityStore::default();
+        for i in 0..8 {
+            let at = Vec3::new(f64::from(i), 64.0, 0.5);
+            for kind in [MobKind::Sheep, MobKind::Zombie, MobKind::Villager] {
+                store.insert(new_mob(kind, at, rng));
+            }
+            let stone = ItemStack {
+                count: 1 + i,
+                item_id: 1,
+            };
+            store.insert(ferrite_entity::item::new_item(at, Vec3::ZERO, stone, rng));
+            store.insert(ferrite_entity::arrow::new_arrow(
+                at,
+                Vec3::ZERO,
+                2.0,
+                Some(Uuid::from_u128(5)),
+                rng,
+            ));
+            store.insert(ferrite_entity::tnt::new_primed_tnt_owned(at, 80, None));
+            store.insert(record(f64::from(i), 70.0, 3.0));
+        }
+        store
+    }
+
+    #[test]
+    fn publishing_in_place_gives_what_a_first_publish_gives() {
+        let dimension = crate::game::Dimension::Overworld;
+        let mut rng = ferrite_entity::Rng::new(11);
+        let mut store = mixed_store(&mut rng);
+        let mut index = EntityIndex::default();
+        let (mut owned, mut scratch) = (OwnedSet::default(), OwnedSet::default());
+        for round in 0..24_u32 {
+            index.sync_store(&store, dimension, &mut owned, &mut scratch);
+            let mut fresh = EntityIndex::default();
+            fresh.sync_store(
+                &store,
+                dimension,
+                &mut OwnedSet::default(),
+                &mut OwnedSet::default(),
+            );
+            assert_eq!(index.entries().count(), store.len());
+            for data in store.data_slice() {
+                let uuid = data.uuid;
+                assert_eq!(index.get(uuid), fresh.get(uuid), "round {round}");
+                assert_eq!(index.nbt_of(uuid), fresh.nbt_of(uuid), "round {round}");
+                assert_eq!(index.origin_of(uuid), fresh.origin_of(uuid));
+                assert_eq!(index.equipment_of(uuid), fresh.equipment_of(uuid));
+            }
+            let keys = store.keys().to_vec();
+            for (i, key) in (0_u32..).zip(keys) {
+                if (i + round) % 3 == 0 {
+                    continue;
+                }
+                let pos = store.pos(key).unwrap();
+                store.set_pos(key, pos + Vec3::new(0.25, 0.0, 0.5));
+                store.set_vel(key, Vec3::new(0.0, f64::from(round), 0.0));
+                let data = store.data_mut(key).unwrap();
+                data.tick_count += 1;
+                data.yaw += 1.0;
+                if let Some(mob) = data.mob.as_mut() {
+                    mob.health -= 0.25;
+                    mob.target = (round % 2 == 0).then(|| Uuid::from_u128(u128::from(round)));
+                    mob.fire = round as u16;
+                    mob.saddled = round % 5 == 0;
+                }
+                if let Some(item) = data.item.as_mut() {
+                    item.age += 1;
+                    item.target = (round % 4 == 0).then(|| Uuid::from_u128(9));
+                }
+                if let Some(arrow) = data.arrow.as_mut() {
+                    arrow.age += 1;
+                    arrow.stuck = round % 2 == 0;
+                }
+                if let Some(fuse) = data.fuse.as_mut() {
+                    *fuse -= 1;
+                }
+                if round % 7 == 0 {
+                    data.tags.insert(format!("r{round}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark; run explicitly in release mode"]
+    fn bench_sync_store_items_and_sheep() {
+        use ferrite_entity::mob::{MobKind, new_mob};
+        use ferrite_protocol::packets::play::ItemStack;
+        let dimension = crate::game::Dimension::Overworld;
+        let mut rng = ferrite_entity::Rng::new(3);
+        let mut items = EntityStore::default();
+        for i in 0..4096 {
+            let at = Vec3::new(f64::from(i % 64) + 0.5, 65.0, f64::from(i / 64) + 0.5);
+            let stone = ItemStack {
+                count: 1,
+                item_id: 1,
+            };
+            items.insert(ferrite_entity::item::new_item(
+                at,
+                Vec3::ZERO,
+                stone,
+                &mut rng,
+            ));
+        }
+        let mut sheep = EntityStore::default();
+        for i in 0..2116 {
+            let at = Vec3::new(f64::from(i % 46) * 2.0, 65.0, f64::from(i / 46) * 2.0);
+            sheep.insert(new_mob(MobKind::Sheep, at, &mut rng));
+        }
+        for (name, store) in [("items", items), ("sheep", sheep)] {
+            let mut index = EntityIndex::default();
+            let (mut owned, mut scratch) = (OwnedSet::default(), OwnedSet::default());
+            for _ in 0..50 {
+                index.sync_store(&store, dimension, &mut owned, &mut scratch);
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..400 {
+                index.sync_store(&store, dimension, &mut owned, &mut scratch);
+            }
+            let micros = start.elapsed().as_secs_f64() * 1e6 / 400.0;
+            println!("publish-{name},{micros:.1}");
+        }
     }
 }

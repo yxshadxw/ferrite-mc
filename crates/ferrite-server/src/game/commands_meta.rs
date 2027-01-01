@@ -2050,7 +2050,7 @@ fn list_tags(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         for target in &targets {
             let found = match state.players.iter().find(|p| p.uuid == target.uuid) {
                 Some(player) => Some(&player.tags),
-                None => entities.get(target.uuid).map(|entity| &entity.tags),
+                None => entities.get(target.uuid).map(|entity| &*entity.tags),
             };
             if let Some(found) = found.filter(|found| !found.is_empty()) {
                 tags.extend(found.iter().cloned());

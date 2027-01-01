@@ -23,7 +23,7 @@
 use crate::mob::{self, MobKind};
 use crate::physics::BlockGetter;
 use crate::{EntityKey, EntityStore, Rng};
-use ferrite_math::Vec3;
+use ferrite_math::{FloorInt, Vec3};
 
 /// Ticks an ignited monster keeps burning (`igniteForSeconds(8)`).
 pub const BURN_TICKS: u16 = 160;
@@ -72,8 +72,8 @@ pub fn sun_burn_tick(
     wet: bool,
     rng: &mut Rng,
 ) -> bool {
-    let eye = (pos.y + eye_height).floor() as i32;
-    let (x, z) = (pos.x.floor() as i32, pos.z.floor() as i32);
+    let eye = (pos.y + eye_height).floor_i32();
+    let (x, z) = (pos.x.floor_i32(), pos.z.floor_i32());
     let Some(level) = blocks.brightness(x, eye, z) else {
         return false;
     };
@@ -145,9 +145,9 @@ pub fn tick_flee_sun_restrict(
         return None;
     }
     let here = [
-        start.x.floor() as i32,
-        start.y.floor() as i32,
-        start.z.floor() as i32,
+        start.x.floor_i32(),
+        start.y.floor_i32(),
+        start.z.floor_i32(),
     ];
     if let Some(shade) = state.shade_pos {
         let close = (shade[0] - here[0]).abs() <= 1
@@ -218,9 +218,9 @@ fn lower_closed_wooden_door(blocks: &impl BlockGetter, x: i32, y: i32, z: i32) -
 pub fn door_above(blocks: &impl BlockGetter, pos: Vec3) -> Option<[i32; 3]> {
     lower_closed_wooden_door(
         blocks,
-        pos.x.floor() as i32,
-        pos.y.floor() as i32 + 1,
-        pos.z.floor() as i32,
+        pos.x.floor_i32(),
+        pos.y.floor_i32() + 1,
+        pos.z.floor_i32(),
     )
 }
 
@@ -299,7 +299,7 @@ pub fn tick_break_door(
                     door_on_path(
                         blocks,
                         pos,
-                        &state.path,
+                        store.path(key),
                         usize::from(state.path_index),
                         usize::from(state.path_len),
                     )

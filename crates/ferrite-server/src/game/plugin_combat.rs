@@ -38,7 +38,7 @@ pub(super) fn guard(hooks: Option<Hooks>, world: WorldId) -> Option<DamageGuard>
     let (hooks, policy) = hooks?;
     Some(DamageGuard::new(move |entities, blow: &Blow| {
         let data = entities.data(blow.key)?;
-        let name = data.mob.map_or("", |mob| mob.kind.name());
+        let name = data.mob.as_ref().map_or("", |mob| mob.kind.name());
         let id = data.uuid;
         let amount = plugin_damage(Some(hooks.as_ref()), policy, blow.amount, |plugins| {
             plugins.entity_damaged(id, name, blow.blame.cause, f64::from(blow.amount))

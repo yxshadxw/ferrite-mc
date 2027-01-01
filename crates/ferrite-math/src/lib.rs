@@ -9,6 +9,7 @@
 
 pub mod aabb;
 pub mod direction;
+pub mod floor;
 pub mod fx;
 pub mod mth;
 pub mod pos;
@@ -20,6 +21,7 @@ pub mod view;
 
 pub use aabb::{AABB, ClipHit};
 pub use direction::{Axis, Direction};
+pub use floor::FloorInt;
 pub use pos::{BlockPos, ChunkPos, SectionPos};
 pub use raycast::{BlockHit, raycast, raycast_shapes};
 pub use shape::{PLAYER_MAX_UP_STEP, VoxelShape, collide, collide_with_step};

@@ -354,7 +354,11 @@ impl Region {
         }
         let present: Vec<Uuid> = (self.entities.keys().iter())
             .filter_map(|&key| self.entities.data(key))
-            .filter(|data| data.mob.is_some_and(|mob| mob.kind == MobKind::Warden))
+            .filter(|data| {
+                data.mob
+                    .as_ref()
+                    .is_some_and(|mob| mob.kind == MobKind::Warden)
+            })
             .map(|data| data.uuid)
             .collect();
         self.ears.wardens.retain(|uuid, _| present.contains(uuid));
@@ -539,7 +543,10 @@ impl Region {
         for &key in self.entities.keys() {
             if let Some(at) = self.entities.pos(key)
                 && let Some(data) = self.entities.data(key)
-                && !data.mob.is_some_and(|mob| mob.kind == MobKind::Warden)
+                && !data
+                    .mob
+                    .as_ref()
+                    .is_some_and(|mob| mob.kind == MobKind::Warden)
             {
                 stands(at, &|| Source::of(data));
             }

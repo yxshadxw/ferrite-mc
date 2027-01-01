@@ -118,7 +118,7 @@ pub(super) fn at(pos: [i32; 3]) -> Value {
 
 /// An entity for an event: what it is, and all of its data.
 pub(crate) fn entity_json(record: &EntityRecord, world: super::WorldId) -> Value {
-    let killer = record.data.mob.and_then(|mob| mob.last_killer);
+    let killer = record.data.mob.as_ref().and_then(|mob| mob.last_killer);
     let nbt = entity_to_nbt(record).map(|mut nbt| {
         if let Some(killer) = killer {
             let id = killer.as_u128();
