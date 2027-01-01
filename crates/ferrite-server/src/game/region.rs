@@ -22462,11 +22462,13 @@ impl Region {
                 } else {
                     1.0
                 };
+                // `ExplosionInteraction.MOB`: without `mob_griefing` nothing breaks or burns.
+                let griefing = Self::mob_griefing(ctx);
                 self.queued_explosions.push((
                     [landing.pos.x, landing.pos.y, landing.pos.z],
                     power,
-                    fire,
-                    true,
+                    fire && griefing,
+                    griefing,
                     owner,
                     Some((landing.uuid, landing.owner)),
                 ));
@@ -37588,6 +37590,39 @@ mod tests {
             }
             let blown: Vec<f32> = region.queued_explosions.iter().map(|e| e.1).collect();
             assert_eq!(blown, [f32::from(power)]);
+        }
+    }
+
+    /// `LargeFireball.onHit` and `WitherSkull.onHit` blow up as a mob does.
+    #[tokio::test]
+    async fn fireballs_and_wither_skulls_obey_mob_griefing() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(8, 65, 8, stone).unwrap();
+        for griefing in [true, false] {
+            (ctx.rules.lock().unwrap())
+                .set("mob_griefing", if griefing { "true" } else { "false" })
+                .unwrap();
+            for (id, lights) in [("fireball", true), ("wither_skull", false)] {
+                let mut nbt = ferrite_nbt::Compound::default();
+                let id = ferrite_nbt::Tag::String(format!("minecraft:{id}").into());
+                nbt.insert("id".into(), id);
+                let pos = ferrite_nbt::List::Double(vec![8.5, 67.0, 8.5]);
+                nbt.insert("Pos".into(), ferrite_nbt::Tag::List(pos));
+                let mut record = super::super::entity_save::entity_from_nbt(&nbt).unwrap();
+                record.vel = ferrite_math::Vec3::new(0.0, -1.0, 0.0);
+                let mut region = Region::default();
+                region.held_chunks.insert(ChunkPos(0, 0), 1);
+                region.entities.insert(record);
+                for _ in 0..5 {
+                    region.tick_arrows(&ctx);
+                }
+                let blown: Vec<_> = (region.queued_explosions.iter())
+                    .map(|e| (e.2, e.3))
+                    .collect();
+                assert_eq!(blown, [(lights && griefing, griefing)]);
+            }
         }
     }
 

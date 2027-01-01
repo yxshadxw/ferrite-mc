@@ -69,6 +69,17 @@ def hit(server, name):
     return *broken(server), there, answer
 
 
+def no_griefing(server, kind):
+    server.run("gamerule mob_griefing false")
+    try:
+        clean(server)
+        server.run(f"summon {kind} 8.5 {Y + 3} 8.5 {{ExplosionPower:3b,Motion:[0d,-1d,0d]}}")
+        server.step(12)
+        return *broken(server), "", ""
+    finally:
+        server.run("gamerule mob_griefing true")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--official", default=str(ROOT / "vanilla/26.3/server.jar"))
@@ -87,6 +98,7 @@ def main():
                 server.clock()
                 rows = [(f"fireball {name}", fireball, nbt) for name, nbt in FIREBALLS.items()]
                 rows += [(f"crystal, {name}", hit, name) for name in HITS]
+                rows += [(f"{thrown}, no mob_griefing", no_griefing, thrown) for thrown in ("fireball", "wither_skull")]
                 for name, blast, what in rows:
                     counts, fires, second, answers = zip(*(blast(server, what) for _ in range(args.runs)))
                     print(f"{kind} | {name} | {min(counts)}-{max(counts)} | {min(fires)}-{max(fires)} | {sorted(set(second))} | "
