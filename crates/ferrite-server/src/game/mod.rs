@@ -6666,6 +6666,7 @@ impl CommandRuntime<'_> {
         aggro: Option<Uuid>,
         credit: Option<Uuid>,
         bypass_armor: bool,
+        explosion: bool,
         dimension: Dimension,
     ) {
         let from = self
@@ -6686,7 +6687,15 @@ impl CommandRuntime<'_> {
         if self.worlds.owner_world(world, chunk).is_some() {
             self.worlds
                 .schedule_at_world_chunk(world, chunk, move |region| {
-                    region.damage_entity_with(uuid, amount, origin, aggro, credit, bypass_armor);
+                    region.damage_entity_with(
+                        uuid,
+                        amount,
+                        origin,
+                        aggro,
+                        credit,
+                        bypass_armor,
+                        explosion,
+                    );
                 });
         }
     }
@@ -7193,6 +7202,7 @@ impl CommandRuntime<'_> {
                         aggro,
                         credit,
                         bypasses_armor,
+                        ferrite_data::tags::contains("damage_type", "is_explosion", &damage_type),
                         target.dimension,
                     );
                 }

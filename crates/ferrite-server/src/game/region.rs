@@ -2321,7 +2321,7 @@ pub struct Region {
     explosion_source: Option<Uuid>,
     /// The entity that blows up next, such as the primed TNT.
     exploding: Option<Uuid>,
-    /// Who threw [`Self::exploding`], mobs included.
+    /// Who lit or threw [`Self::exploding`], mobs included.
     thrower: Option<Uuid>,
     /// TNT blocks that a blast lit since the entities began to tick: they start in the next tick.
     lit_by_blasts: Vec<ferrite_entity::EntityKey>,
@@ -27347,6 +27347,7 @@ impl Region {
                 continue;
             }
             self.exploding = Some(tnt);
+            self.thrower = owner;
             self.explode_by_decay(
                 // `PrimedTnt.explode`: `getY(0.0625)`.
                 [
@@ -27527,17 +27528,8 @@ impl Region {
 
     /// `Explosion.getIndirectSourceEntity`: the living thing behind a blast. A mob is its own, TNT
     /// and projectiles have one, and beds, carts and end crystals have none.
-    fn blast_owner(&self, exploding: Option<Uuid>, lit_by: Option<Uuid>) -> Option<Uuid> {
-        if self.explosion_source.is_some() {
-            return self.explosion_source;
-        }
-        let id = exploding?;
-        let crystal = self.entities.keys().iter().any(|&key| {
-            (self.entities.data(key)).is_some_and(|data| {
-                data.uuid == id && data.kind == ferrite_entity::dragon::crystal_type()
-            })
-        });
-        lit_by.filter(|_| !crystal)
+    fn blast_owner(&self, thrower: Option<Uuid>) -> Option<Uuid> {
+        self.explosion_source.or(thrower)
     }
 
     /// `TntBlock.wasExploded`: primed TNT with a short fuse, without the sound of one that is lit.
@@ -27846,7 +27838,7 @@ impl Region {
             // `TntBlock.dropFromExplosion` is false; `TntBlock.wasExploded` lights it instead.
             if ferrite_data::blocks::state(state).is_some_and(|(name, _)| name == "minecraft:tnt") {
                 if Self::tnt_explodes(ctx) {
-                    let owner = self.blast_owner(exploding, thrower.or(killer));
+                    let owner = self.blast_owner(thrower);
                     self.light_by_blast(pos, owner);
                 }
                 continue;
@@ -31051,9 +31043,10 @@ impl Region {
         aggro: Option<Uuid>,
         credit: Option<Uuid>,
     ) -> bool {
-        self.damage_entity_with(uuid, amount, origin, aggro, credit, false)
+        self.damage_entity_with(uuid, amount, origin, aggro, credit, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn damage_entity_with(
         &mut self,
         uuid: Uuid,
@@ -31062,6 +31055,7 @@ impl Region {
         aggro: Option<Uuid>,
         credit: Option<Uuid>,
         bypass_armor: bool,
+        explosion: bool,
     ) -> bool {
         let key = self.entities.keys().iter().copied().find(|key| {
             self.entities
@@ -31071,6 +31065,18 @@ impl Region {
         let Some(key) = key else {
             return false;
         };
+        // `EndCrystal.hurtServer`: any damage breaks it, and it blows up unless a blast did.
+        if ferrite_entity::dragon::is_crystal(&self.entities, key) {
+            if let Some(flags) = self.entities.flags_mut(key) {
+                flags.set(ferrite_entity::Flags::REMOVED, true);
+            }
+            if let Some(at) = self.entities.pos(key).filter(|_| !explosion) {
+                let center = [at.x, at.y, at.z];
+                let crystal = Some((uuid, None));
+                (self.queued_explosions).push((center, 6.0, false, true, credit, crystal));
+            }
+            return true;
+        }
         let source = origin.map(|p| ferrite_math::Vec3::new(p[0], p[1], p[2]));
         // The causing player gets the kill (loot with `killed_by_player`, advancements).
         if let Some(player) = credit {
@@ -31425,7 +31431,7 @@ impl Region {
         let dies_normally = mob::state(&self.entities, key)
             .is_some_and(|state| state.kind != mob::MobKind::EnderDragon);
         if dies_normally {
-            self.damage_entity_with(uuid, f32::MAX, None, None, None, true);
+            self.damage_entity_with(uuid, f32::MAX, None, None, None, true, false);
             if mob::state(&self.entities, key).is_some_and(|state| state.is_dead()) {
                 return true;
             }
@@ -37492,11 +37498,16 @@ mod tests {
         let (player, mob, thrown) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         type Blast = (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
         // The mob that blows up, the thing that does, who threw it, the player behind it.
-        let blasts: [(Blast, Option<Uuid>); 5] = [
+        let blasts: [(Blast, Option<Uuid>); 6] = [
             ((None, None, None, None), None),
             ((Some(mob), Some(mob), None, None), Some(mob)),
             ((None, Some(thrown), Some(mob), None), Some(mob)),
-            ((None, Some(thrown), None, Some(player)), Some(player)),
+            (
+                (None, Some(thrown), Some(player), Some(player)),
+                Some(player),
+            ),
+            // So has an end crystal.
+            ((None, Some(thrown), None, Some(player)), None),
             // A bed has a player behind it but is no entity.
             ((None, None, None, Some(player)), None),
         ];
@@ -38110,6 +38121,28 @@ mod tests {
         // The same spin does not pick the same mob again, and never the one out of reach.
         assert!(spin_victims(&region.entities, bbox, &mut hit).is_empty());
         assert!(!hit.contains(&far_uuid));
+    }
+
+    #[test]
+    fn damage_breaks_an_end_crystal() {
+        let player = Some(Uuid::from_u128(5));
+        for explosion in [false, true] {
+            let mut region = Region::default();
+            let at = ferrite_math::Vec3::new(0.5, 64.0, 0.5);
+            let record = ferrite_entity::dragon::new_crystal(at);
+            let uuid = record.data.uuid;
+            let key = region.entities.insert(record);
+            let hit = |region: &mut Region| {
+                region.damage_entity_with(uuid, 0.0, None, player, player, false, explosion)
+            };
+            assert!(hit(&mut region));
+            hit(&mut region);
+            assert!(region.entities.flags(key).unwrap().has(Flags::REMOVED));
+            let center = [0.5, 64.0, 0.5];
+            let blast = (center, 6.0, false, true, player, Some((uuid, None)));
+            let expected = if explosion { vec![] } else { vec![blast] };
+            assert_eq!(region.queued_explosions, expected);
+        }
     }
 
     #[test]

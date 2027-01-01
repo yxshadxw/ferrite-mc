@@ -1148,7 +1148,14 @@ pub(super) fn damage(
     let named = |name: &str| ctx.argument(name).map(|_| single(ctx, name)).transpose();
     let by = named("entity")?;
     let cause = named("cause")?;
-    if shrugs_off(source, &target, amount, &damage_type) {
+    // `EndCrystal.hurtServer` shrugs the dragon off.
+    let is = |entity: Option<&EntityView>, name: &str| {
+        (entity.and_then(|entity| entity.kind))
+            .is_some_and(|kind| ferrite_data::entity_props::get(kind).key == name)
+    };
+    let dragon = is(cause.as_ref().or(by.as_ref()), "minecraft:ender_dragon")
+        && is(Some(&target), "minecraft:end_crystal");
+    if dragon || shrugs_off(source, &target, amount, &damage_type) {
         return Err(failure("commands.damage.invulnerable", vec![]));
     }
     let args = vec![
