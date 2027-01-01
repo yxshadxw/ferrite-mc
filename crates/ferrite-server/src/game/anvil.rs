@@ -493,7 +493,7 @@ impl AnvilChunkSource {
         })
     }
 
-    /// A `.fworld` single-blob world source loaded wholly into RAM and persisted atomically.
+    /// A `.fworld` single-blob world source: saved chunks are read from it when they are needed.
     pub fn with_fworld(
         blob_path: PathBuf,
         registry: Arc<RuntimeRegistry>,
@@ -2600,6 +2600,11 @@ impl AnvilChunkSource {
                             if compact && saved != ferrite_world::SaveKind::Rewritten {
                                 world.compact(&store.blob_path)?;
                             }
+                            drop(world);
+                            // Saved chunks are read from disk from here on. Their RAM copies
+                            // are freed after the write lock is gone again.
+                            let released = store.world.write().unwrap().release_saved();
+                            drop(released);
                             Ok(())
                         })
                         .await;
@@ -3702,10 +3707,14 @@ fn load_or_generate_column(
                 if !fworld.has_chunks.load(Ordering::Acquire) {
                     None
                 } else {
-                    let bytes = fworld.world.read().unwrap().get_raw(x, z)?;
-                    match bytes {
-                        Some(raw) => Some(column_from_nbt_bytes(
-                            &raw,
+                    // The chunk may have to come from disk: not with the store locked.
+                    let record = fworld.world.read().unwrap().record(x, z);
+                    match record {
+                        Some(record) => Some(column_from_nbt_bytes(
+                            &record.decompress(
+                                fworld.compression,
+                                ferrite_world::MAX_FWORLD_UNCOMPRESSED_BYTES,
+                            )?,
                             source.dimension,
                             &source.registry,
                         )?),

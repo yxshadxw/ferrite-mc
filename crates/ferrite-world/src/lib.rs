@@ -853,8 +853,8 @@ pub use network::{
 };
 mod fworld;
 pub use fworld::{
-    BlobCompression, BlobError, CompressedChunkRecord, Fworld, FworldColdStore, FworldIndexV5,
-    MAX_FWORLD_FILE_UNCOMPRESSED_BYTES, MAX_FWORLD_UNCOMPRESSED_BYTES, SaveKind,
+    BlobCompression, BlobError, ColdRecord, CompressedChunkRecord, Fworld, FworldColdStore,
+    FworldIndexV5, MAX_FWORLD_FILE_UNCOMPRESSED_BYTES, MAX_FWORLD_UNCOMPRESSED_BYTES, SaveKind,
     fworld_journal_path,
 };
 mod region;
