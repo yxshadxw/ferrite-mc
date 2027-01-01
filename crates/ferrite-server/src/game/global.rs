@@ -1,6 +1,6 @@
 use super::fx::FxMap;
 use super::{Dimension, WorldId, chat::PlayerChatState};
-use ferrite_net::game::{Outbound, OutboundSender, WakeBatch, packet, shared_packet};
+use ferrite_net::game::{Outbound, OutboundSender, packet, shared_packet};
 use ferrite_profiler::Timings;
 use ferrite_protocol::{
     Encode, FrameEncoder, Packet, VarInt,
@@ -443,7 +443,6 @@ struct TrackingJob {
     seq: u64,
     input: Arc<TickInput>,
     shared_encoder: Option<Arc<FrameEncoder>>,
-    runtime: Option<tokio::runtime::Handle>,
     pending_chunks: Vec<(usize, Vec<SeenSet>)>,
     done_chunks: Vec<(usize, Vec<SeenSet>)>,
     /// Pre-allocated chunk buffers recycled across ticks to avoid per-tick `split_off` allocs.
@@ -464,7 +463,6 @@ impl TrackingWorkers {
                 seq: 0,
                 input: Arc::new(TickInput::default()),
                 shared_encoder: None,
-                runtime: None,
                 pending_chunks: Vec::new(),
                 done_chunks: Vec::new(),
                 recycled_chunks: Vec::with_capacity(threads),
@@ -483,7 +481,7 @@ impl TrackingWorkers {
                     let (lock, work_cv, done_cv) = &*s;
                     let mut scratch = WorkerScratch::default();
                     loop {
-                        let (first, mut chunk, input, shared_encoder, runtime) = {
+                        let (first, mut chunk, input, shared_encoder) = {
                             let mut job = lock.lock();
                             loop {
                                 if let Some((first, chunk)) = job.pending_chunks.pop() {
@@ -493,7 +491,6 @@ impl TrackingWorkers {
                                         chunk,
                                         Arc::clone(&job.input),
                                         job.shared_encoder.clone(),
-                                        job.runtime.clone(),
                                     );
                                 }
                                 if job.stopping {
@@ -502,16 +499,13 @@ impl TrackingWorkers {
                                 work_cv.wait(&mut job);
                             }
                         };
-                        {
-                            let _wakes = runtime.map(WakeBatch::new);
-                            run_tracking_chunk(
-                                &input,
-                                shared_encoder.as_deref(),
-                                first,
-                                &mut chunk,
-                                &mut scratch,
-                            );
-                        }
+                        run_tracking_chunk(
+                            &input,
+                            shared_encoder.as_deref(),
+                            first,
+                            &mut chunk,
+                            &mut scratch,
+                        );
                         drop(input);
                         drop(shared_encoder);
                         let mut job = lock.lock();
@@ -1237,8 +1231,6 @@ pub struct GlobalRegion {
     /// Shared encoder matching server compression config so multi-viewer movement and chat
     /// broadcasts compress wire frames once per message instead of once per recipient.
     shared_encoder: Option<Arc<FrameEncoder>>,
-    /// The runtime of the connections, to wake their writers together ([`WakeBatch`]).
-    runtime: Option<tokio::runtime::Handle>,
     tick_input: Arc<TickInput>,
     single_scratch: WorkerScratch,
     observed_buf: Vec<SeenSet>,
@@ -1268,7 +1260,6 @@ impl Default for GlobalRegion {
             visible: Vec::new(),
             timings: None,
             shared_encoder: None,
-            runtime: None,
             tick_input: Arc::new(TickInput::default()),
             single_scratch: WorkerScratch::default(),
             observed_buf: Vec::new(),
@@ -1283,15 +1274,6 @@ impl Default for GlobalRegion {
     }
 }
 impl GlobalRegion {
-    pub fn set_runtime(&mut self, runtime: Option<tokio::runtime::Handle>) {
-        self.runtime = runtime;
-    }
-
-    /// Holds back the writer wake-ups of a pass over all players until it is over.
-    fn wake_together(&self) -> Option<WakeBatch> {
-        self.runtime.clone().map(WakeBatch::new)
-    }
-
     /// Configures pre-compressed fan-out encoding matching `ServerConfig`.
     pub fn set_shared_compression(
         &mut self,
@@ -1510,7 +1492,6 @@ fn movement_packets(
 
 impl GlobalRegion {
     pub fn join(&mut self, mut p: GlobalPlayer) {
-        let _wakes = self.wake_together();
         let joined = encode_for_fanout(self.shared_encoder.as_deref(), &p.info());
         let mut all_entries = Vec::with_capacity(self.players.len() + 1);
         for old in self.players.values() {
@@ -1843,7 +1824,6 @@ impl GlobalRegion {
 
     /// Takes a player out. Everyone reads `message` if it is given, `Some(None)` being nothing.
     pub fn leave_saying(&mut self, id: Uuid, message: Option<Option<PlainText>>) {
-        let _wakes = self.wake_together();
         if let Some(p) = self.players.remove(&id) {
             let removed_slot = self.player_slots.remove(&id);
             if let Some(last) = removed_slot.and_then(|s| self.last_poses.get_mut(s as usize))
@@ -2055,7 +2035,6 @@ impl GlobalRegion {
         if !self.tracking_changed() {
             return;
         }
-        let _wakes = self.wake_together();
         #[cfg(test)]
         {
             self.tracking_passes += 1;
@@ -2305,7 +2284,6 @@ impl GlobalRegion {
                 job.seq = job.seq.wrapping_add(1);
                 job.input = Arc::clone(&self.tick_input);
                 job.shared_encoder = self.shared_encoder.clone();
-                job.runtime = self.runtime.clone();
                 job.pending_chunks.clear();
                 job.done_chunks.clear();
                 // Leave the first chunk (`0..per`) on the already-running main thread and wake

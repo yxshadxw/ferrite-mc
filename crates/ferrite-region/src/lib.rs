@@ -884,9 +884,8 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
         if s.global_lost.is_none() {
-            // The worker that takes the next global tick runs it; until then there is nothing to
-            // wake one for.
             s.global_tasks.push(Box::new(task));
+            self.shared.wake.notify_one();
         }
     }
     pub fn owner(&self, chunk: ChunkPos) -> Option<RegionId> {

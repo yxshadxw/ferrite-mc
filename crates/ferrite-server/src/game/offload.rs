@@ -27,9 +27,6 @@ impl<T: Send + 'static> Latest<T> {
             Condvar::new(),
         ));
         let handle = Arc::clone(&shared);
-        // The worker is not a thread of the runtime the connections run on, and what it makes goes
-        // to every player.
-        let runtime = tokio::runtime::Handle::try_current().ok();
         let worker = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
@@ -47,7 +44,6 @@ impl<T: Send + 'static> Latest<T> {
                             slot = wake.wait(slot).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let _wakes = runtime.clone().map(ferrite_net::game::WakeBatch::new);
                     work(value);
                 }
             })

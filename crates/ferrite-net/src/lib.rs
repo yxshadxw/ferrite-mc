@@ -1686,9 +1686,8 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
                 }
                 game::Incoming::Message(msg) => {
                     queue_body(&mut bodies, msg, &mut close);
-                    // Keep collecting briefly so packets pushed by regions leave in one batch. A
-                    // region that woke its writers after its tick has queued all it had.
-                    if let Some(notify) = linger_notify.as_ref().filter(|_| !queue.take_settled()) {
+                    // Keep collecting briefly so packets pushed by regions leave in one batch.
+                    if let Some(notify) = &linger_notify {
                         let tick = notify.notified();
                         tokio::pin!(tick);
                         while close.is_none() {
