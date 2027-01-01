@@ -711,7 +711,7 @@ pub fn plan(state: &GameState) -> Vec<Step> {
         .collect();
     order.sort_unstable();
     snapshot = order.into_iter().map(|(_, r, v)| (r, v)).collect();
-    let mut placed: super::fx::FxMap<Uuid, [f64; 3]> = Default::default();
+    let mut placed: HashMap<Uuid, [f64; 3]> = HashMap::new();
     for (rider, vehicle) in snapshot {
         let (
             Some((rider_pos, rider_is_player, rider_rot)),

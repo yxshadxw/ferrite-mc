@@ -441,7 +441,7 @@ pub struct EntityStore {
     /// Keys of entities carrying a falling block state, so the falling pass does not scan
     /// every mob and item in the region each tick.
     falling_keys: Vec<EntityKey>,
-    by_id: ferrite_math::fx::FxMap<i32, EntityKey>,
+    by_id: HashMap<i32, EntityKey>,
     index: SectionIndex,
     /// Hurt and death sounds queued by `mob::hurt_with` for the owning region to play.
     mob_sounds: Vec<MobSound>,
@@ -508,7 +508,7 @@ impl EntityStore {
             flags: Vec::new(),
             data: Vec::new(),
             falling_keys: Vec::new(),
-            by_id: Default::default(),
+            by_id: HashMap::new(),
             index: SectionIndex::default(),
             mob_sounds: Vec::new(),
             statuses: Vec::new(),

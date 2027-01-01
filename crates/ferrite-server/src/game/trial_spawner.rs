@@ -10,8 +10,7 @@
 //! scanned only below y=40 (trial chambers are underground), so the 200-bot surface benchmark
 //! never walks the 33x17x33 block volume. Trial Omen is rare enough to scan anywhere.
 
-use super::fx::FxMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ferrite_entity::effect::Effect;
@@ -227,7 +226,7 @@ impl TrialSpawnerManager {
     pub fn tick(
         &mut self,
         store: &mut EntityStore,
-        players: &mut FxMap<Uuid, Player>,
+        players: &mut HashMap<Uuid, Player>,
         rng: &mut Rng,
         blocks: &impl ferrite_entity::BlockGetter,
         source: Option<&AnvilChunkSource>,
@@ -243,7 +242,7 @@ impl TrialSpawnerManager {
 
     fn discover(
         &mut self,
-        players: &mut FxMap<Uuid, Player>,
+        players: &mut HashMap<Uuid, Player>,
         blocks: &impl ferrite_entity::BlockGetter,
         source: &AnvilChunkSource,
     ) {
@@ -346,7 +345,7 @@ impl TrialSpawnerManager {
     fn advance(
         &mut self,
         store: &mut EntityStore,
-        players: &FxMap<Uuid, Player>,
+        players: &HashMap<Uuid, Player>,
         rng: &mut Rng,
         blocks: &impl ferrite_entity::BlockGetter,
         source: Option<&AnvilChunkSource>,
