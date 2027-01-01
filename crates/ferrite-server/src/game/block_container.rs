@@ -226,7 +226,10 @@ pub fn store_command_slots(
 
 /// The items of any block entity inventory with `Items` in its NBT, sized to its slot count.
 pub fn load_slots(source: &AnvilChunkSource, [x, y, z]: [i32; 3], size: usize) -> Vec<ItemStack> {
-    let mut items = load_items(source.block_entity(x, y, z).as_ref());
+    // Decoded where it is stored: a copy of a full container is hundreds of allocations.
+    let mut items = source
+        .with_block_entity(x, y, z, load_items)
+        .unwrap_or_default();
     items.resize(size, ItemStack::empty());
     items
 }
@@ -263,7 +266,7 @@ pub fn store_slots(
     else {
         return;
     };
-    let result = source.update_block_entity(x, y, z, |entity| {
+    let result = source.edit_block_entity(x, y, z, |entity| {
         let entity = entity.get_or_insert_with(|| {
             let mut data = Compound::new();
             data.insert("id".into(), Tag::String(block.into()));
@@ -365,7 +368,7 @@ pub fn set_slot(
         entry.insert("Slot".into(), Tag::Byte(slot));
         entry
     });
-    let result = source.update_block_entity(x, y, z, |entity| {
+    let result = source.edit_block_entity(x, y, z, |entity| {
         let Some(Tag::List(List::Compound(list))) =
             entity.as_mut().and_then(|e| e.data.get_mut("Items"))
         else {

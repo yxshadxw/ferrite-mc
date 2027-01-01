@@ -1841,6 +1841,59 @@ impl AnvilChunkSource {
         Ok(result)
     }
 
+    /// [`Self::update_block_entity`] for hoppers and the containers they fill, many times a
+    /// second: the block entity is changed where it is, without a copy of its items.
+    ///
+    /// `f` has to leave the block entity as it was when it reports no change.
+    pub(super) fn edit_block_entity<R>(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        f: impl FnOnce(&mut Option<ferrite_world::BlockEntity>) -> (bool, R),
+    ) -> anyhow::Result<R> {
+        let key = (x.div_euclid(16), z.div_euclid(16));
+        let local = (x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8);
+        let mut shard = self.shard(key.0, key.1).write();
+        // A chunk that is unchanged so far, or that someone else holds, goes the long way.
+        let Some(dirty) =
+            (shard.dirty.get_mut(&key)).filter(|dirty| Arc::strong_count(&dirty.chunk) == 1)
+        else {
+            drop(shard);
+            return self.update_block_entity(x, y, z, f);
+        };
+        // Moves the chunk, without a copy of what it holds, when a cache still points to it.
+        let chunk = Arc::make_mut(&mut dirty.chunk);
+        let (changed, result) = if let Some(place) = chunk.block_entities.get_mut(&local) {
+            let empty = ferrite_world::BlockEntity {
+                type_id: place.type_id,
+                data: ferrite_nbt::Compound::new(),
+            };
+            let mut entity = Some(std::mem::replace(place, empty));
+            let outcome = f(&mut entity);
+            match entity {
+                Some(entity) => *place = entity,
+                None => drop(chunk.block_entities.remove(&local)),
+            }
+            outcome
+        } else {
+            let mut entity = None;
+            let outcome = f(&mut entity);
+            if let Some(entity) = entity.filter(|_| outcome.0) {
+                chunk.block_entities.insert(local, entity);
+            }
+            outcome
+        };
+        if changed {
+            dirty.frame = None;
+            dirty.version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
+            drop(shard);
+            self.block_entity_rev.fetch_add(1, Ordering::Release);
+        }
+        Ok(result)
+    }
+
     fn note_orphan(&self, chunk: &ferrite_world::Chunk, [x, y, z]: [i32; 3], state: u32) {
         let local = (x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8);
         if chunk.block_entities.is_empty() || !chunk.block_entities.contains_key(&local) {
@@ -4745,6 +4798,25 @@ mod tests {
         let removed = ready(&source, 0, 0, 0).await;
         assert_ne!(&*second, &*removed);
         assert_eq!(&*removed, &*original, "no block entity again");
+
+        // An edit in place reaches the viewer as well, and can add, change and remove.
+        for text in ["third", "fourth"] {
+            let before = ready(&source, 0, 0, 0).await;
+            source
+                .edit_block_entity(pos[0], pos[1], pos[2], |slot| {
+                    *slot = Some(sign_entity(pos, text));
+                    (true, ())
+                })
+                .unwrap();
+            assert_ne!(&*before, &*ready(&source, 0, 0, 0).await, "{text}");
+            let stored = source.block_entity(pos[0], pos[1], pos[2]);
+            assert_eq!(stored, Some(sign_entity(pos, text)));
+        }
+        source
+            .edit_block_entity(pos[0], pos[1], pos[2], |slot| (slot.take().is_some(), ()))
+            .unwrap();
+        assert_eq!(source.block_entity(pos[0], pos[1], pos[2]), None);
+        assert_eq!(&*ready(&source, 0, 0, 0).await, &*original);
 
         // A no-op closure must not re-encode or invalidate.
         let encodes = source.cache_stats().encodes;

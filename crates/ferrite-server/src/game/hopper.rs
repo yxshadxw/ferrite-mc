@@ -86,11 +86,19 @@ fn number(entity: Option<&BlockEntity>, key: &str) -> i32 {
 
 /// A hopper's items and cooldown from its block entity.
 pub fn load(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> HopperData {
-    let entity = source.block_entity(x, y, z);
-    HopperData {
-        items: block_container::load_slots(source, [x, y, z], SIZE),
-        cooldown: number(entity.as_ref(), "TransferCooldown"),
-    }
+    source
+        .with_block_entity(x, y, z, |entity| {
+            let mut items = block_container::load_items(entity);
+            items.truncate(SIZE);
+            HopperData {
+                items,
+                cooldown: number(entity, "TransferCooldown"),
+            }
+        })
+        .unwrap_or_else(|| HopperData {
+            items: vec![ItemStack::empty(); SIZE],
+            cooldown: 0,
+        })
 }
 
 /// Writes a hopper's items and cooldown back, keeping unrelated NBT.
@@ -108,7 +116,7 @@ fn store_cooldown(source: &AnvilChunkSource, [x, y, z]: [i32; 3], cooldown: i32)
     }) else {
         return;
     };
-    let result = source.update_block_entity(x, y, z, |entity| {
+    let result = source.edit_block_entity(x, y, z, |entity| {
         if entity.is_none() && cooldown == 0 {
             return (false, ());
         }
