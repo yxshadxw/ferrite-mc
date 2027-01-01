@@ -7,7 +7,7 @@ use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::tracker::{self, Sink};
 use crate::{EntityKey, allocate_id, random_uuid};
 use ferrite_inventory::PlayerInventory;
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::{AABB, FloorInt, Vec3};
 use ferrite_protocol::{
     VarInt,
     packets::play::{ItemStack, MetaValue, TakeItemEntity},
@@ -482,11 +482,16 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         return;
     }
     let pos = store.pos(key).unwrap();
-    let moved = old_pos.x.floor() != pos.x.floor()
-        || old_pos.y.floor() != pos.y.floor()
-        || old_pos.z.floor() != pos.z.floor();
-    let rate = if moved { 2 } else { 40 };
-    if tick_count.is_multiple_of(rate) && is_mergeable(store, key) {
+    let moved = || {
+        old_pos.x.floor_i32() != pos.x.floor_i32()
+            || old_pos.y.floor_i32() != pos.y.floor_i32()
+            || old_pos.z.floor_i32() != pos.z.floor_i32()
+    };
+    // Every other tick after it came into another block, otherwise every 40.
+    if tick_count.is_multiple_of(2)
+        && (tick_count.is_multiple_of(40) || moved())
+        && is_mergeable(store, key)
+    {
         merge_with_neighbours(store, key);
     }
     let Some(data) = store.data_mut(key) else {
@@ -503,7 +508,13 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
             item.age = 0;
         }
     }
-    let vel = physics::drift(blocks, store.bbox(key).unwrap(), store.vel(key).unwrap());
+    let (bounds, vel) = (store.bbox(key).unwrap(), store.vel(key).unwrap());
+    // Nothing places blocks while the items tick, so an item that stayed is as deep as before.
+    let vel = if bounds == bbox {
+        physics::drift_at(blocks, bounds, vel, water_depth, lava_depth)
+    } else {
+        physics::drift(blocks, bounds, vel)
+    };
     store.set_vel(key, vel);
     let flags = store.flags_mut(key).unwrap();
     if (vel - old_vel).length_sqr() > 0.01 {

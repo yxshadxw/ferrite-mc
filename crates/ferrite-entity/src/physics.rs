@@ -757,6 +757,19 @@ pub struct Touched {
     pub cactus: bool,
 }
 
+/// Whether a box that goes `way` is in `cell` at one of 31 points between its start and its end.
+///
+/// Out of line: inlined, the compiler works out every step for each entity on each tick before it
+/// knows whether any block on the way matters.
+#[cold]
+#[inline(never)]
+fn passes_through(before: AABB, way: Vec3, cell: AABB) -> bool {
+    (1..32).any(|step| {
+        let part = f64::from(step) / 32.0;
+        before.move_by(way * part).intersects(cell)
+    })
+}
+
 /// `Entity.applyEffectsFromBlocks` of what is not alive and came from `from`: webs and powder
 /// snow hold it, honey slows its slide, bubbles lift or pull it.
 pub fn touch_blocks(
@@ -831,14 +844,8 @@ pub fn touch_blocks(
                 ));
                 let stays = now.intersects(cell);
                 // A long way is walked in steps that miss no block.
-                let passed = || {
-                    before.intersects(cell)
-                        || far
-                            && (1..32).any(|step| {
-                                let part = f64::from(step) / 32.0;
-                                before.move_by((pos - from) * part).intersects(cell)
-                            })
-                };
+                let passed =
+                    || before.intersects(cell) || far && passes_through(before, pos - from, cell);
                 if !stays && !passed() {
                     continue;
                 }
