@@ -745,11 +745,15 @@ pub mod tags {
     /// Whether `LIVE` holds anything, so that a server without packs pays one plain read.
     static HAS_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    /// Counts the calls of [`set_live`], so that an answer kept from before is not used after.
+    static LIVE_VERSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     /// Replaces the tags [`contains`] answers from; `None` goes back to the built-in ones.
     pub fn set_live(tags: Option<std::sync::Arc<Live>>) {
         let any = tags.is_some();
         LIVE.store(tags);
         HAS_LIVE.store(any, std::sync::atomic::Ordering::Release);
+        LIVE_VERSION.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// The tags data packs left, when any pack changed one.
@@ -769,6 +773,34 @@ pub mod tags {
             return live.contains(registry, name, entry);
         }
         get(registry, name).is_some_and(|tag| tag.contains(entry))
+    }
+
+    /// An answer of [`block_has`]: the version of the tags, the tag, the block and what was said.
+    type Kept = (u32, &'static str, &'static str, bool);
+
+    /// [`contains`] for a block tag, for names that live as long as the program, such as literals
+    /// and those of `blocks::state`. The same address and length are then always the same name, so
+    /// each thread keeps its last answers by address instead of searching by name again.
+    pub fn block_has(name: &'static str, block: &'static str) -> bool {
+        const KEPT: usize = 1024;
+        thread_local! {
+            static ANSWERS: [std::cell::Cell<Kept>; KEPT] =
+                const { [const { std::cell::Cell::new((0, "", "", false)) }; KEPT] };
+        }
+        let same = |a: &'static str, b: &'static str| std::ptr::eq(a, b);
+        let version = LIVE_VERSION.load(std::sync::atomic::Ordering::Acquire);
+        let mixed = (name.as_ptr() as usize).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (block.as_ptr() as usize).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        ANSWERS.with(|answers| {
+            let kept = &answers[(mixed >> 40) % KEPT];
+            let (at, tag, of, said) = kept.get();
+            if at == version && same(tag, name) && same(of, block) && !name.is_empty() {
+                return said;
+            }
+            let said = contains("block", name, block);
+            kept.set((version, name, block, said));
+            said
+        })
     }
 
     /// The entry of `state` in the table path finding keeps, or 0 for an unknown state. `built_in`

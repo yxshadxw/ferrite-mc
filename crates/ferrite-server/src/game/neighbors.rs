@@ -65,7 +65,7 @@ const fn face_index(direction: Direction) -> usize {
     }
 }
 
-pub(super) fn direction_of(name: &str) -> Option<Direction> {
+pub(super) fn direction_of(name: &'static str) -> Option<Direction> {
     match name {
         "down" => Some(Direction::Down),
         "up" => Some(Direction::Up),
@@ -93,8 +93,8 @@ pub(super) fn block_name(state: u16) -> Option<&'static str> {
     ferrite_data::blocks::state(state).map(|(name, _)| short(name))
 }
 
-pub(super) fn tagged(tag: &str, name: &str) -> bool {
-    ferrite_data::tags::contains("block", tag, name)
+pub(super) fn tagged(tag: &'static str, name: &'static str) -> bool {
+    ferrite_data::tags::block_has(tag, name)
 }
 
 /// Rebuilds a state with one property replaced, keeping every other property (including
@@ -126,16 +126,16 @@ pub(super) fn direction_key(direction: Direction) -> &'static str {
     }
 }
 
-fn is_fence(name: &str) -> bool {
+fn is_fence(name: &'static str) -> bool {
     name.ends_with("_fence")
 }
 
-fn is_pane(name: &str) -> bool {
+fn is_pane(name: &'static str) -> bool {
     name.ends_with("_pane") || name.ends_with("_bars")
 }
 
 /// `WallBlock` states end in `_wall`; `wall_torch`, `wall_sign` and `wall_banner` do not.
-fn is_wall(name: &str) -> bool {
+fn is_wall(name: &'static str) -> bool {
     name.ends_with("_wall")
 }
 
@@ -292,7 +292,7 @@ fn face_sturdy(world: &impl BlockWorld, pos: [i32; 3], direction: Direction) -> 
 
 /// The solid part of vanilla's fence, pane and wall `connectsTo`: a full face towards the block,
 /// unless `Block.isExceptionForConnection` names the neighbour. Leaves are never sturdy.
-fn face_joins(neighbor_state: u16, name: &str, toward: Direction) -> bool {
+fn face_joins(neighbor_state: u16, name: &'static str, toward: Direction) -> bool {
     full_face(neighbor_state, toward.opposite())
         && !matches!(
             name,
@@ -303,7 +303,7 @@ fn face_joins(neighbor_state: u16, name: &str, toward: Direction) -> bool {
 }
 
 /// `FenceGateBlock.connectsToDirection`: a gate joins what stands at its two ends.
-fn gate_joins(neighbor_state: u16, name: &str, toward: Direction) -> bool {
+fn gate_joins(neighbor_state: u16, name: &'static str, toward: Direction) -> bool {
     name.ends_with("_fence_gate")
         && property(neighbor_state, "facing")
             .and_then(direction_of)
@@ -315,7 +315,7 @@ fn gate_joins(neighbor_state: u16, name: &str, toward: Direction) -> bool {
 
 /// Whether the fence, pane or wall `name` joins `neighbor_state`, which lies `toward` it:
 /// `FenceBlock.connectsTo`, `IronBarsBlock.attachsTo` and `WallBlock.connectsTo`.
-fn joins(name: &str, neighbor_state: u16, toward: Direction) -> bool {
+fn joins(name: &'static str, neighbor_state: u16, toward: Direction) -> bool {
     let Some(other) = block_name(neighbor_state) else {
         return false;
     };
@@ -466,7 +466,7 @@ fn update_shape(
 }
 
 /// Vanilla `BushBlock.mayPlaceOn`: the block below is in `tag`.
-fn may_place_on(world: &impl BlockWorld, pos: [i32; 3], tag: &str) -> bool {
+fn may_place_on(world: &impl BlockWorld, pos: [i32; 3], tag: &'static str) -> bool {
     let Some(state) = neighbor(world, pos, Direction::Down) else {
         return true;
     };
@@ -509,7 +509,7 @@ fn vegetation_ground(world: &impl BlockWorld, pos: [i32; 3]) -> bool {
 /// Single-cell plants with no properties (`ShortGrassBlock`, `FernBlock`, dead/firefly bush,
 /// sweet berry bush). They are the common case behind a floating plant when the grass block
 /// beneath it is broken.
-fn is_single_vegetation(name: &str) -> bool {
+fn is_single_vegetation(name: &'static str) -> bool {
     matches!(
         name,
         "short_grass" | "fern" | "bush" | "firefly_bush" | "sweet_berry_bush"
@@ -517,7 +517,7 @@ fn is_single_vegetation(name: &str) -> bool {
 }
 
 /// Two-cell plants whose halves must stay stacked (`DoublePlantBlock`).
-fn is_double_vegetation(name: &str) -> bool {
+fn is_double_vegetation(name: &'static str) -> bool {
     matches!(name, "tall_grass" | "large_fern" | "pitcher_plant")
 }
 
@@ -634,10 +634,10 @@ pub fn can_survive(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
 }
 
 /// `canSurvive` of the blocks nothing but a player, a command or a neighbour can cut loose.
-fn held_survives(name: &str, state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
+fn held_survives(name: &'static str, state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
     let at = |side| neighbor(world, pos, side);
     let below = || at(Direction::Down);
-    let below_in = |tag: &str| {
+    let below_in = |tag: &'static str| {
         below().is_none_or(|state| block_name(state).is_some_and(|below| tagged(tag, below)))
     };
     let named = |side, wanted: &[&str]| {
@@ -1069,7 +1069,7 @@ pub(super) fn settled_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) 
 /// these are the ones that stand beside redstone, so that a pulse passes them quickly.
 fn is_plain(state: u16) -> bool {
     static TABLE: std::sync::LazyLock<Box<[bool]>> = std::sync::LazyLock::new(|| {
-        let plain = |name: &str| {
+        let plain = |name: &'static str| {
             matches!(
                 name,
                 "air"
@@ -1410,7 +1410,7 @@ pub(super) fn placed_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) -
 }
 
 /// [`support_side`] of the blocks of [`held_survives`] and the lanterns.
-fn held_side(name: &str, state: u16) -> Option<Direction> {
+fn held_side(name: &'static str, state: u16) -> Option<Direction> {
     match name {
         "cake" | "big_dripleaf" => Some(Direction::Down),
         "shelf_mushroom" | "tripwire_hook" => property(state, "facing")
@@ -1471,13 +1471,13 @@ fn frogspawn_survives(world: &impl BlockWorld, pos: [i32; 3]) -> bool {
 
 /// `MultifaceBlock.updateShape` and `VineBlock.updateShape` blocks: thin blocks whose `true`
 /// sides each hang on the neighbour there.
-fn is_multiface(name: &str) -> bool {
+fn is_multiface(name: &'static str) -> bool {
     matches!(name, "glow_lichen" | "sculk_vein" | "resin_clump")
 }
 
 /// Plants and layers whose `updateShape` turns them to air as soon as `canSurvive` fails.
 /// Sugar cane, cactus and bamboo are missing on purpose: they only schedule a tick.
-pub(in crate::game) fn drops_with_support(name: &str) -> bool {
+pub(in crate::game) fn drops_with_support(name: &'static str) -> bool {
     is_single_vegetation(name)
         || is_double_vegetation(name)
         || tagged("small_flowers", name)
@@ -1531,7 +1531,7 @@ pub(super) fn is_solid(state: u16) -> bool {
 /// `canSurvive` of the blocks of [`drops_with_support`]; `bright` is
 /// `getRawBrightness(pos, 0) >= 13`, which only mushrooms ask for.
 fn generated_survives(
-    name: &str,
+    name: &'static str,
     state: u16,
     pos: [i32; 3],
     world: &impl BlockWorld,
@@ -1587,7 +1587,7 @@ fn generated_survives(
 }
 
 /// The other blocks that go with their support, or with the other half of their plant.
-fn drops_when_updated(name: &str) -> bool {
+fn drops_when_updated(name: &'static str) -> bool {
     drops_with_support(name)
         || name.ends_with("torch")
         || name.ends_with("_banner")
@@ -1602,7 +1602,7 @@ fn drops_when_updated(name: &str) -> bool {
 }
 
 /// The only side whose updates make a block look for its support, `None` when all of them do.
-fn support_side(name: &str, state: u16) -> Option<Direction> {
+fn support_side(name: &'static str, state: u16) -> Option<Direction> {
     let behind = || {
         property(state, "facing")
             .and_then(direction_of)
@@ -1630,7 +1630,7 @@ fn support_side(name: &str, state: u16) -> Option<Direction> {
     .then_some(Direction::Down)
 }
 
-fn is_chest(name: &str) -> bool {
+fn is_chest(name: &'static str) -> bool {
     name.ends_with("chest") && name != "ender_chest"
 }
 
@@ -1893,7 +1893,7 @@ fn growing_plant(stem: &str) -> Option<(&'static str, Direction)> {
     }
 }
 
-fn is_speleothem(name: &str) -> bool {
+fn is_speleothem(name: &'static str) -> bool {
     tagged("speleothems", name)
 }
 
