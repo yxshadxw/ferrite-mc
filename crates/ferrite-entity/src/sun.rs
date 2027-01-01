@@ -299,7 +299,7 @@ pub fn tick_break_door(
                     door_on_path(
                         blocks,
                         pos,
-                        &state.path,
+                        store.path(key),
                         usize::from(state.path_index),
                         usize::from(state.path_len),
                     )

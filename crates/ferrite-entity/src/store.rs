@@ -100,6 +100,10 @@ pub struct EntityData {
     /// Living state, for the modelled mobs. Boxed because it is over three kilobytes, which every
     /// item, arrow and orb would carry otherwise, here and in its command snapshot.
     pub mob: Option<Box<MobState>>,
+    /// Path waypoints of a mob as block positions (`PathNavigation.getPath`), of which
+    /// [`MobState::path_len`] are in use. Saves and commands never read them, so they stay out of
+    /// the state that every publish copies.
+    pub path: Vec<[i32; 3]>,
     /// Experience-orb state, for `minecraft:experience_orb`.
     pub orb: Option<OrbState>,
     /// Trade and profession state, for `minecraft:villager`.
@@ -208,6 +212,7 @@ impl EntityData {
             item: None,
             arrow: None,
             mob: None,
+            path: Vec::new(),
             orb: None,
             villager: None,
             bobber: None,
@@ -239,7 +244,7 @@ impl EntityData {
     }
 
     /// Clones persistent entity state for command NBT snapshots without copying transient
-    /// network tracking pairings (`seen_by`).
+    /// network tracking pairings (`seen_by`) or the path being walked.
     pub fn clone_for_snapshot(&self) -> Self {
         Self {
             id: self.id,
@@ -256,6 +261,7 @@ impl EntityData {
             item: self.item.clone(),
             arrow: self.arrow,
             mob: self.mob.clone(),
+            path: Vec::new(),
             orb: self.orb,
             villager: self.villager.clone(),
             bobber: self.bobber,
@@ -287,13 +293,15 @@ impl EntityData {
     }
 
     /// Takes over the state of `other`, a changed copy of this entity, but stays the same entity:
-    /// its ids, its viewers and its place in the store remain. Viewers get every synched value
-    /// that differs.
+    /// its ids, its viewers, the path it walks and its place in the store remain. Viewers get
+    /// every synched value that differs.
     pub fn replace_state(&mut self, other: Self) {
         let old = std::mem::replace(self, other);
         self.id = old.id;
         self.uuid = old.uuid;
         self.tracker = old.tracker;
+        // A snapshot says how far along the path the mob is, but leaves the path itself out.
+        self.path = old.path;
         self.cell = old.cell;
         self.home = old.home;
         let new = std::mem::replace(&mut self.metadata, old.metadata);
@@ -899,6 +907,11 @@ impl EntityStore {
         self.dense(key).map(|i| &self.data[i])
     }
 
+    /// The waypoints a mob walks along; empty for anything else.
+    pub fn path(&self, key: EntityKey) -> &[[i32; 3]] {
+        self.data(key).map_or(&[], |data| &data.path)
+    }
+
     #[inline]
     pub fn data_at(&self, dense: usize) -> &EntityData {
         &self.data[dense]
@@ -1117,6 +1130,27 @@ mod tests {
             flags: Flags::default(),
             data: EntityData::new(allocate_id(), random_uuid(), 71, 0.25, 0.25),
         }
+    }
+
+    #[test]
+    fn a_snapshot_leaves_the_path_out_and_writing_it_back_keeps_the_path() {
+        let waypoints = vec![[1, 64, 0], [2, 64, 0], [3, 64, 0]];
+        let mut mob = crate::mob::new_mob(
+            MobKind::Zombie,
+            Vec3::new(0.5, 64.0, 0.5),
+            &mut crate::Rng::new(1),
+        );
+        mob.data.path.clone_from(&waypoints);
+        let state = mob.data.mob.as_mut().unwrap();
+        (state.path_len, state.path_index) = (3, 1);
+
+        let snapshot = mob.data.clone_for_snapshot();
+        assert!(snapshot.path.is_empty());
+        mob.data.replace_state(snapshot);
+        // Without its path the mob would walk towards the world origin.
+        assert_eq!(mob.data.path, waypoints);
+        let state = mob.data.mob.as_ref().unwrap();
+        assert_eq!((state.path_len, state.path_index), (3, 1));
     }
 
     #[test]

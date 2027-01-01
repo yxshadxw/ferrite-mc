@@ -36,7 +36,7 @@ fn checksum(store: &EntityStore) -> u64 {
                 mob.health.to_bits(),
                 mob.wander_timer,
                 mob.path_len,
-                mob.path,
+                &data.path[..usize::from(mob.path_len)],
             )
                 .hash(&mut hash);
             (mob.wander_yaw.to_bits(), mob.moving, mob.no_action_time).hash(&mut hash);

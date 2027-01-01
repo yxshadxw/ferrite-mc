@@ -39787,10 +39787,9 @@ mod tests {
             st.can_break_doors = true;
             st.door_pos = Some([6, 65, 4]);
             st.door_ticks = 42;
-            st.path[0] = [5, 65, 4];
-            st.path[1] = [6, 65, 4];
             st.path_len = 2;
         }
+        zom.data.path = vec![[5, 65, 4], [6, 65, 4]];
 
         let mut vil = mob::new_mob(
             MobKind::Villager,
@@ -39800,12 +39799,11 @@ mod tests {
         let v_uuid = vil.data.uuid;
         if let Some(st) = vil.data.mob.as_mut() {
             st.opened_door = Some([258, 65, 4]);
-            st.path[0] = [259, 65, 4];
-            st.path[1] = [261, 65, 4];
             st.path_len = 2;
             st.path_index = 1;
             st.path_timer = 13;
         }
+        vil.data.path = vec![[259, 65, 4], [261, 65, 4]];
 
         let mut skel = mob::new_mob(
             MobKind::Skeleton,
@@ -39835,6 +39833,7 @@ mod tests {
         assert_eq!(vs.path_len, 2);
         assert_eq!(vs.path_index, 1);
         assert_eq!(vs.path_timer, 13);
+        assert_eq!(east.entities.path(ek_vil), [[259, 65, 4], [261, 65, 4]]);
 
         let ek_skel = east
             .entities

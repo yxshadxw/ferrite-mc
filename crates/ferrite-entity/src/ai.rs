@@ -6076,16 +6076,15 @@ fn tick_mob_doors(
     start: Vec3,
     events: &mut Vec<MobEvent>,
 ) {
-    let (path, index, len, opened_door) =
-        mob::state(store, key).map_or(([[0; 3]; path::MAX_PATH], 0, 0, None), |state| {
-            (
-                state.path,
-                usize::from(state.path_index),
-                usize::from(state.path_len),
-                state.opened_door,
-            )
-        });
-    let door_to_open = path::door_to_open_on_path(blocks, start, &path, index, len);
+    let (index, len, opened_door) = mob::state(store, key).map_or((0, 0, None), |state| {
+        (
+            usize::from(state.path_index),
+            usize::from(state.path_len),
+            state.opened_door,
+        )
+    });
+    let path = store.path(key);
+    let door_to_open = path::door_to_open_on_path(blocks, start, path, index, len);
     let mut next_opened = opened_door;
     if let Some(prev_door) = opened_door
         && Some(prev_door) != door_to_open
@@ -6103,12 +6102,13 @@ fn tick_mob_doors(
                 }
                 let other_pos = store.pos(other_key)?;
                 let other_index = usize::from(other.path_index);
-                let other_len = usize::from(other.path_len).min(other.path.len());
-                let slice = other.path.get(other_index..other_len).unwrap_or(&[]);
+                let other_path = store.path(other_key);
+                let other_len = usize::from(other.path_len).min(other_path.len());
+                let slice = other_path.get(other_index..other_len).unwrap_or(&[]);
                 Some((other_pos, slice))
             })
             .collect();
-        match path::check_door_to_close(blocks, start, &path, index, len, prev_door, others) {
+        match path::check_door_to_close(blocks, start, path, index, len, prev_door, others) {
             path::DoorCloseCheck::Close => {
                 events.push(MobEvent::SetDoor {
                     at: prev_door,
@@ -8582,16 +8582,19 @@ fn follow_path_with(
     target: Vec3,
     options: &path::PathOptions,
 ) -> Option<f32> {
-    let (mut len, mut index, mut timer, mut path, max_range) =
-        mob::state(store, key).map_or((0u8, 0u8, 0u16, [[0i32; 3]; path::MAX_PATH], 32), |state| {
+    let (mut len, mut index, mut timer, max_range) =
+        mob::state(store, key).map_or((0u8, 0u8, 0u16, 32), |state| {
             (
                 state.path_len,
                 state.path_index,
                 state.path_timer,
-                state.path,
                 mob_path_range(state),
             )
         });
+    // Taken out of the store while it is walked, and put back below.
+    let mut path =
+        (store.data_mut(key)).map_or_else(Vec::new, |data| std::mem::take(&mut data.path));
+    len = len.min(u8::try_from(path.len()).unwrap_or(u8::MAX));
     if timer == 0 || (len > 0 && index >= len) {
         let goal = [
             target.x.floor_i32(),
@@ -8612,10 +8615,7 @@ fn follow_path_with(
         len = u8::try_from(found.len().min(path::MAX_PATH)).unwrap_or(u8::MAX);
         index = 0;
         timer = REPATH_TICKS;
-        path = [[0; 3]; path::MAX_PATH];
-        for (slot, waypoint) in path.iter_mut().zip(found.iter()) {
-            *slot = *waypoint;
-        }
+        path = found;
     }
     let mut yaw = None;
     while index < len {
@@ -8704,8 +8704,10 @@ fn follow_path_with(
         yaw = Some(yaw_towards(dx, dz));
         break;
     }
-    if let Some(state) = mob::state_mut(store, key) {
-        state.path = path;
+    if let Some(data) = store.data_mut(key)
+        && let Some(state) = data.mob.as_deref_mut()
+    {
+        data.path = path;
         state.path_len = len;
         state.path_index = index;
         state.path_timer = timer;
@@ -12002,7 +12004,7 @@ mod tests {
             climbed_top,
             "spider must climb, sidestep around partial overhang, and top the wall: {:?}, path={:?}",
             store.pos(key),
-            mob::state(&store, key).map(|s| &s.path[..usize::from(s.path_len)])
+            store.path(key)
         );
     }
 
@@ -12056,11 +12058,7 @@ mod tests {
                 &[],
                 &mut rng,
             );
-            let st = mob::state(&store, skel).unwrap();
-            if st.path[..usize::from(st.path_len)]
-                .iter()
-                .any(|p| p[2] >= 2)
-            {
+            if store.path(skel).iter().any(|p| p[2] >= 2) {
                 saw_shaded_path = true;
             }
             if store.pos(skel).unwrap().z >= 1.5 {

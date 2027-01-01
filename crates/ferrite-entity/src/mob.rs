@@ -1198,8 +1198,7 @@ pub struct MobState {
     pub last_hurt: f32,
     /// Ticks until a chicken lays its next egg (`Chicken.eggTime`); zero for other kinds.
     pub egg_time: u32,
-    /// Path waypoints as block positions (`PathNavigation.getPath`).
-    pub path: [[i32; 3]; crate::path::MAX_PATH],
+    /// How many waypoints of [`crate::EntityData::path`] are in use.
     pub path_len: u8,
     pub path_index: u8,
     /// Ticks until the path is recomputed.
@@ -1586,7 +1585,6 @@ impl MobState {
             aggressive: false,
             last_hurt: 0.0,
             egg_time: 0,
-            path: [[0; 3]; crate::path::MAX_PATH],
             path_len: 0,
             path_index: 0,
             path_timer: 0,
