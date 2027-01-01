@@ -1524,6 +1524,29 @@ mod spawn_range_tests {
     }
 }
 
+/// Where the players of a region lie in memory, in the order a loop over them goes. A player is
+/// six kilobytes and little of it is still in the cache one tick later; a loop that reads a bit of
+/// everything would wait for each piece in turn.
+struct Ahead(Vec<*const Player>);
+
+impl Ahead {
+    /// What a tick reads of a player: all but what it looks at and its menu, which come first.
+    const TICK: std::ops::Range<usize> =
+        std::mem::offset_of!(Player, survival)..size_of::<Player>();
+    fn of(players: &HashMap<Uuid, Player>) -> Self {
+        Self(players.values().map(std::ptr::from_ref).collect())
+    }
+
+    /// Has player `at` brought in while others are still worked on.
+    #[inline]
+    fn fetch(&self, at: usize) {
+        if let Some(player) = self.0.get(at) {
+            let start = player.cast::<u8>().wrapping_add(Self::TICK.start);
+            ferrite_math::ahead::fetch_bytes(start, Self::TICK.len());
+        }
+    }
+}
+
 fn player_anger_targets(players: &HashMap<Uuid, Player>) -> Vec<(Uuid, ferrite_math::Vec3)> {
     players
         .iter()
@@ -28899,7 +28922,9 @@ impl Region {
             .of(ctx.dimension)
             .clone();
         let shown = fight_fanout::Holding::players();
-        for (&id, p) in players.iter_mut() {
+        let ahead = Ahead::of(&players);
+        for (at, (&id, p)) in players.iter_mut().enumerate() {
+            ahead.fetch(at + 1);
             // The first tick of a login reads the parrot save, then announces it to viewers.
             // Shoulder state is keyed by player UUID, so it survives region and dimension
             // hand-offs without living in any one region's entity store.
