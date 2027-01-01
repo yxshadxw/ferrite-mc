@@ -33,6 +33,7 @@ def main():
     cli.add_argument("--scenario", choices=SCENARIOS, required=True)
     cli.add_argument("--stage", required=True)
     cli.add_argument("--pairs", type=int, default=5)
+    cli.add_argument("--seconds", type=int, default=30)
     args = cli.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     choices = [("baseline", args.baseline), ("candidate", args.candidate)]
@@ -46,7 +47,7 @@ def main():
                 print(f"{args.scenario} {rep} {side}", flush=True)
                 path = args.output / f"{side}-{rep}.csv"
                 before = os.getloadavg()
-                run(binary, args.scenario, 30, path)
+                run(binary, args.scenario, args.seconds, path)
                 after = os.getloadavg()
                 writer.writerow([rep, side, *summarize(path, args.stage), *before, *after])
                 stream.flush()
