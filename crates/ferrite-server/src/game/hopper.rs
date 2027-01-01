@@ -77,7 +77,7 @@ pub fn enabled(source: &AnvilChunkSource, pos: [i32; 3]) -> bool {
 }
 
 fn number(entity: Option<&BlockEntity>, key: &str) -> i32 {
-    match entity.and_then(|entity| entity.data.get(key)) {
+    match entity.and_then(|entity| block_container::field(&entity.data, key)) {
         Some(Tag::Short(value)) => i32::from(*value),
         Some(Tag::Int(value)) => *value,
         _ => 0,
@@ -86,17 +86,53 @@ fn number(entity: Option<&BlockEntity>, key: &str) -> i32 {
 
 /// A hopper's items and cooldown from its block entity.
 pub fn load(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> HopperData {
-    let entity = source.block_entity(x, y, z);
-    HopperData {
-        items: block_container::load_slots(source, [x, y, z], SIZE),
-        cooldown: number(entity.as_ref(), "TransferCooldown"),
-    }
+    source
+        .with_block_entity(x, y, z, |entity| {
+            let mut items = block_container::load_items(entity);
+            items.truncate(SIZE);
+            HopperData {
+                items,
+                cooldown: number(entity, "TransferCooldown"),
+            }
+        })
+        .unwrap_or_else(|| HopperData {
+            items: vec![ItemStack::empty(); SIZE],
+            cooldown: 0,
+        })
 }
 
 /// Writes a hopper's items and cooldown back, keeping unrelated NBT.
 pub fn store(source: &AnvilChunkSource, [x, y, z]: [i32; 3], data: &HopperData) {
     block_container::store_slots(source, [x, y, z], "minecraft:hopper", &data.items);
     store_cooldown(source, [x, y, z], data.cooldown);
+}
+
+/// [`store`] after the tick of a hopper that held `was`: only the slots that changed are written.
+fn store_moved(
+    source: &AnvilChunkSource,
+    pos @ [x, y, z]: [i32; 3],
+    was: &[ItemStack],
+    data: &HopperData,
+) {
+    let stored = source.edit_block_entity(x, y, z, |entity| {
+        let stored = entity.as_mut().is_some_and(|entity| {
+            block_container::store_changed(&mut entity.data, |slot| &was[slot], &data.items) && {
+                set_cooldown(&mut entity.data, data.cooldown);
+                true
+            }
+        });
+        (stored, stored)
+    });
+    if !matches!(stored, Ok(true)) {
+        store(source, pos, data);
+    }
+}
+
+fn set_cooldown(data: &mut Compound, cooldown: i32) {
+    match data.iter_mut().find(|(key, _)| *key == "TransferCooldown") {
+        Some((_, stored)) => *stored = Tag::Int(cooldown),
+        None => drop(data.insert("TransferCooldown".into(), Tag::Int(cooldown))),
+    }
 }
 
 /// Updates only `TransferCooldown` on the hopper block entity without re-encoding `Items`.
@@ -108,7 +144,7 @@ fn store_cooldown(source: &AnvilChunkSource, [x, y, z]: [i32; 3], cooldown: i32)
     }) else {
         return;
     };
-    let result = source.update_block_entity(x, y, z, |entity| {
+    let result = source.edit_block_entity(x, y, z, |entity| {
         if entity.is_none() && cooldown == 0 {
             return (false, ());
         }
@@ -123,9 +159,7 @@ fn store_cooldown(source: &AnvilChunkSource, [x, y, z]: [i32; 3], cooldown: i32)
         if number(Some(entity), "TransferCooldown") == cooldown {
             return (false, ());
         }
-        entity
-            .data
-            .insert("TransferCooldown".into(), Tag::Int(cooldown));
+        set_cooldown(&mut entity.data, cooldown);
         (true, ())
     });
     if let Err(error) = result {
@@ -280,6 +314,29 @@ fn insert_into_slots(
         }
     }
     (!stack.is_empty()).then_some(stack)
+}
+
+/// [`insert_into_slots`] for one item: the slot that took it and what was in there before.
+fn insert_one(
+    items: &mut [ItemStack],
+    allowed: SlotRange,
+    name: &str,
+    one: &ItemStack,
+) -> Option<(usize, ItemStack)> {
+    allowed.iter().find_map(|slot| {
+        let existing = items.get_mut(slot)?;
+        if !may_place(name, slot, one, existing) {
+            return None;
+        }
+        let after = if existing.is_empty() {
+            one.clone()
+        } else if existing.count < existing.max_stack_size() && same_stack(existing, one) {
+            existing.copy_with_count(existing.count + 1)
+        } else {
+            return None;
+        };
+        Some((slot, std::mem::replace(existing, after)))
+    })
 }
 
 /// The block entities behind the inventory at `pos`: both halves of a double chest.
@@ -610,27 +667,34 @@ fn push_towards(
             continue;
         }
         for (part, stored) in &mut halves {
-            let before = mover.moves().then(|| stored.clone());
+            if !mover.moves() {
+                let Some(taken) = insert_one(stored, allowed, name, &one) else {
+                    continue;
+                };
+                shrink(&mut items[slot]);
+                let (index, was) = &taken;
+                block_container::store_slot(source, *part, name, (*index, was), stored);
+                return Some(*part);
+            }
+            let before = stored.clone();
             if insert_into_slots(stored, allowed, name, one.clone()).is_some() {
                 continue;
             }
-            if let Some(before) = before {
-                let own = mover.own.unwrap_or(Holder::Block(mover.at));
-                let Some(sent) = mover.asks(own, Holder::Block(*part), &one) else {
-                    mover.kept(Some(source), items);
-                    return Some(*part);
-                };
-                let same = block_container::load_slots(source, *part, size) == before;
-                if !mover.kept(Some(source), items) || !same {
+            let own = mover.own.unwrap_or(Holder::Block(mover.at));
+            let Some(sent) = mover.asks(own, Holder::Block(*part), &one) else {
+                mover.kept(Some(source), items);
+                return Some(*part);
+            };
+            let same = block_container::load_slots(source, *part, size) == before;
+            if !mover.kept(Some(source), items) || !same {
+                mover.refuse();
+                return Some(*part);
+            }
+            if sent != one {
+                *stored = before;
+                if insert_into_slots(stored, allowed, name, sent).is_some() {
                     mover.refuse();
                     return Some(*part);
-                }
-                if sent != one {
-                    *stored = before;
-                    if insert_into_slots(stored, allowed, name, sent).is_some() {
-                        mover.refuse();
-                        return Some(*part);
-                    }
                 }
             }
             shrink(&mut items[slot]);
@@ -1138,6 +1202,8 @@ impl Hoppers {
             let mut moved = false;
             let mut changed = false;
             let mut mover = Mover::new(plugins, pos, Some(Holder::Block(pos)));
+            // A plugin may change the stored items while it is asked about a move.
+            let was = (mover.plugins.is_none()).then(|| data.items.clone());
             if let Some(target) = push(source, pos, &mut data.items, &mut mover) {
                 moved = true;
                 if !mover.refused && self.known.contains_key(&target) {
@@ -1183,7 +1249,10 @@ impl Hoppers {
             }
             if moved || changed {
                 data.cooldown = if moved { COOLDOWN } else { 0 };
-                store(source, pos, &data);
+                match &was {
+                    Some(was) => store_moved(source, pos, was, &data),
+                    None => store(source, pos, &data),
+                }
                 self.idle.remove(&pos);
                 self.known.insert(
                     pos,
@@ -1267,6 +1336,37 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         source
+    }
+
+    #[test]
+    fn one_item_goes_into_the_slot_that_inserting_a_stack_picks() {
+        let kinds = ["stone", "dirt", "diamond_sword", "coal", "bucket", "potion"];
+        let mut rng = Rng::new(3);
+        let mut stack = || {
+            let kind = ItemStack::from_name(kinds[rng.next_int(6) as usize]).unwrap();
+            let count = [0, 1, kind.max_stack_size()][rng.next_int(3) as usize];
+            kind.copy_with_count(count)
+        };
+        for round in 0..3000 {
+            let (name, size) = [
+                ("minecraft:chest", 5),
+                ("minecraft:furnace", 3),
+                ("minecraft:brewing_stand", 5),
+            ][round % 3];
+            let items: Vec<_> = (0..size).map(|_| stack()).collect();
+            let one = stack().copy_with_count(1);
+            for face in [Face::Top, Face::Side, Face::Bottom] {
+                let allowed = insert_slots(name, face, size);
+                let (mut whole, mut single) = (items.clone(), items.clone());
+                let fits = insert_into_slots(&mut whole, allowed, name, one.clone()).is_none();
+                let taken = insert_one(&mut single, allowed, name, &one);
+                assert_eq!(taken.is_some(), fits);
+                assert_eq!(single, whole);
+                if let Some((slot, was)) = taken {
+                    assert_eq!(was, items[slot]);
+                }
+            }
+        }
     }
 
     #[test]

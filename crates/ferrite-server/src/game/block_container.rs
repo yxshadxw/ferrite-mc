@@ -226,7 +226,10 @@ pub fn store_command_slots(
 
 /// The items of any block entity inventory with `Items` in its NBT, sized to its slot count.
 pub fn load_slots(source: &AnvilChunkSource, [x, y, z]: [i32; 3], size: usize) -> Vec<ItemStack> {
-    let mut items = load_items(source.block_entity(x, y, z).as_ref());
+    // Decoded where it is stored: a copy of a full container is hundreds of allocations.
+    let mut items = source
+        .with_block_entity(x, y, z, load_items)
+        .unwrap_or_default();
     items.resize(size, ItemStack::empty());
     items
 }
@@ -263,7 +266,7 @@ pub fn store_slots(
     else {
         return;
     };
-    let result = source.update_block_entity(x, y, z, |entity| {
+    let result = source.edit_block_entity(x, y, z, |entity| {
         let entity = entity.get_or_insert_with(|| {
             let mut data = Compound::new();
             data.insert("id".into(), Tag::String(block.into()));
@@ -296,6 +299,103 @@ pub fn store_slots(
     }
 }
 
+/// Changes only the count of a stored stack; `false`, with nothing touched, when the entry is not
+/// plainly `id`, `count` and `Slot` of the same item.
+fn set_count(entry: &mut Compound, before: Option<&ItemStack>, after: &ItemStack) -> bool {
+    if after.is_empty() || !after.components.is_empty() || entry.len() != 3 {
+        return false;
+    }
+    let (mut same, mut count, mut slot) = (false, None, false);
+    for (key, value) in entry.iter_mut() {
+        match (key.as_str(), value) {
+            ("id", Tag::String(id)) => same = Some(id.as_str()) == after.name(),
+            ("count", Tag::Int(stored)) => count = Some(stored),
+            ("Slot", Tag::Byte(_)) => slot = true,
+            _ => return false,
+        }
+    }
+    let Some(count) = count.filter(|count| {
+        same && slot && before.is_none_or(|old| old.item == after.item && old.count == **count)
+    }) else {
+        return false;
+    };
+    *count = after.count;
+    true
+}
+
+fn slot_of(entry: &Compound) -> Option<i8> {
+    match field(entry, "Slot") {
+        Some(Tag::Byte(slot)) => Some(*slot),
+        _ => None,
+    }
+}
+
+/// `data.get(key)` for a compound of a few keys, where looking at each is quicker than hashing.
+pub(super) fn field<'a>(data: &'a Compound, key: &str) -> Option<&'a Tag> {
+    (data.iter().find(|(name, _)| *name == key)).map(|(_, value)| value)
+}
+
+/// The slots of a stored `Items` list that differ between `was` and `items`, written into the
+/// list. `false`, with nothing touched, when the list is not the one `was` came from in the shape
+/// [`save_items`] gives it; then all of it has to be written again.
+pub(super) fn store_changed<'a>(
+    data: &mut Compound,
+    was: impl Fn(usize) -> &'a ItemStack,
+    items: &[ItemStack],
+) -> bool {
+    let Some((_, Tag::List(List::Compound(list)))) =
+        data.iter_mut().find(|(key, _)| *key == "Items")
+    else {
+        return false;
+    };
+    let mut entries = list.iter();
+    let filled = (0..items.len()).filter(|&slot| !was(slot).is_empty());
+    for slot in filled {
+        if entries.next().and_then(slot_of).map(usize::try_from) != Some(Ok(slot)) {
+            return false;
+        }
+    }
+    if entries.next().is_some() {
+        return false;
+    }
+    let mut at = 0;
+    for (slot, after) in items.iter().enumerate() {
+        let before = was(slot);
+        let stored = !before.is_empty();
+        if before != after && !(stored && set_count(&mut list[at], Some(before), after)) {
+            if stored {
+                list.remove(at);
+            }
+            if let Some(mut entry) = super::item_keep::to_nbt_keeping_item(after) {
+                entry.insert("Slot".into(), Tag::Byte(slot as i8));
+                list.insert(at, entry);
+                at += 1;
+            }
+            continue;
+        }
+        at += usize::from(stored);
+    }
+    true
+}
+
+/// [`store_slots`] after one slot changed: `was` is what `load_slots` gave for the slot `index`.
+pub fn store_slot(
+    source: &AnvilChunkSource,
+    pos @ [x, y, z]: [i32; 3],
+    block: &str,
+    (index, was): (usize, &ItemStack),
+    items: &[ItemStack],
+) {
+    let stored = source.edit_block_entity(x, y, z, |entity| {
+        let old = |slot: usize| if slot == index { was } else { &items[slot] };
+        let stored = (entity.as_mut()).is_some_and(|e| store_changed(&mut e.data, old, items));
+        (stored, stored)
+    });
+    if !matches!(stored, Ok(true)) {
+        store_slots(source, pos, block, items);
+    }
+}
+
 /// The first slot of `order` (restricted to `0..size`) that holds a stack, with that stack as a
 /// viewer is sent it. Only the matching slot is decoded; the block entity is not cloned.
 ///
@@ -309,7 +409,8 @@ pub fn first_filled_slot(
 ) -> Option<(usize, ItemStack)> {
     source
         .with_block_entity(x, y, z, |entity| {
-            let Some(Tag::List(List::Compound(list))) = entity.and_then(|e| e.data.get("Items"))
+            let Some(Tag::List(List::Compound(list))) =
+                entity.and_then(|e| field(&e.data, "Items"))
             else {
                 return None;
             };
@@ -317,7 +418,7 @@ pub fn first_filled_slot(
             // The last entry per slot, as `load_items_raw` lets later entries overwrite.
             let mut entries: [Option<&Compound>; SIZE] = [None; SIZE];
             for entry in list {
-                let Some(Tag::Byte(slot)) = entry.get("Slot") else {
+                let Some(Tag::Byte(slot)) = field(entry, "Slot") else {
                     continue;
                 };
                 if let Some(target) = usize::try_from(*slot)
@@ -365,16 +466,18 @@ pub fn set_slot(
         entry.insert("Slot".into(), Tag::Byte(slot));
         entry
     });
-    let result = source.update_block_entity(x, y, z, |entity| {
+    let result = source.edit_block_entity(x, y, z, |entity| {
         let Some(Tag::List(List::Compound(list))) =
             entity.as_mut().and_then(|e| e.data.get_mut("Items"))
         else {
             return (false, false);
         };
-        let slot_of = |entry: &Compound| match entry.get("Slot") {
-            Some(Tag::Byte(slot)) => Some(*slot),
-            _ => None,
-        };
+        let mut same = list.iter_mut().filter(|entry| slot_of(entry) == Some(slot));
+        if let (Some(only), None) = (same.next(), same.next())
+            && set_count(only, None, stack)
+        {
+            return (true, true);
+        }
         list.retain(|existing| slot_of(existing) != Some(slot));
         if let Some(entry) = entry {
             // Keep the list ordered by slot like `save_items` writes it.
@@ -532,7 +635,7 @@ pub fn still_there(source: &AnvilChunkSource, opened: &Opened) -> bool {
 /// A stack the client can be sent: components without a network form (kept as raw NBT from a
 /// world save) are dropped with a warning instead of failing the packet.
 fn network_safe(stack: ItemStack) -> ItemStack {
-    if stack.encode_network().is_ok() {
+    if stack.components.is_empty() || stack.encode_network().is_ok() {
         return stack;
     }
     let mut safe = stack.copy_with_count(stack.count);
@@ -576,11 +679,11 @@ fn load_items_raw(entity: Option<&BlockEntity>) -> Vec<ItemStack> {
 /// Vanilla `ContainerHelper.loadAllItems` for a container of `size` slots.
 pub(super) fn items_of(data: &Compound, size: usize) -> Vec<ItemStack> {
     let mut items = vec![ItemStack::empty(); size];
-    let Some(Tag::List(List::Compound(list))) = data.get("Items") else {
+    let Some(Tag::List(List::Compound(list))) = field(data, "Items") else {
         return items;
     };
     for entry in list {
-        let Some(Tag::Byte(slot)) = entry.get("Slot") else {
+        let Some(Tag::Byte(slot)) = field(entry, "Slot") else {
             continue;
         };
         let Some(target) = usize::try_from(*slot).ok().and_then(|s| items.get_mut(s)) else {
@@ -842,6 +945,52 @@ mod tests {
         source
     }
 
+    #[test]
+    fn writing_the_changed_slots_gives_what_writing_every_slot_gives() {
+        let mut named = ItemStack::from_name("stone").unwrap();
+        named.components.insert(
+            ferrite_item::component_ids::REPAIR_COST,
+            ferrite_item::Component::RepairCost(6),
+        );
+        let kinds = [
+            ItemStack::empty(),
+            ItemStack::from_name("stone").unwrap(),
+            ItemStack::from_name("dirt").unwrap(),
+            named,
+        ];
+        let mut rng = ferrite_entity::Rng::new(7);
+        let mut stack = || {
+            let kind = &kinds[rng.next_int(4) as usize];
+            kind.copy_with_count((1 + rng.next_int(3)) * i32::from(!kind.is_empty()))
+        };
+        for _ in 0..4000 {
+            let was: Vec<_> = (0..5).map(|_| stack()).collect();
+            let mut items = was.clone();
+            for slot in &mut items {
+                let other = stack();
+                if other.count == 1 {
+                    *slot = other;
+                } else if !slot.is_empty() {
+                    slot.count += other.count;
+                }
+            }
+            let mut data = Compound::new();
+            data.insert("Items".into(), save_items(&was));
+            assert!(store_changed(&mut data, |slot| &was[slot], &items));
+            assert_eq!(data["Items"], save_items(&items));
+
+            // A list that is not the one the items came from is left alone.
+            let mut other = was.clone();
+            let slot = other.iter().position(ItemStack::is_empty);
+            if let Some(slot) = slot {
+                other[slot] = kinds[1].clone();
+                data.insert("Items".into(), save_items(&was));
+                let stored = data.clone();
+                assert!(!store_changed(&mut data, |slot| &other[slot], &items));
+                assert_eq!(data, stored);
+            }
+        }
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn single_slot_pull_matches_the_full_decode() {
         let source = loaded().await;

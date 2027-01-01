@@ -62,6 +62,11 @@ pub fn hop(rng: &mut crate::Rng) -> Vec3 {
     Vec3::new(-turn.sin() * 0.02, f64::from(0.2_f32), -turn.cos() * 0.02)
 }
 
+/// `PrimedTnt.getRandomShortFuse` of a fresh fuse, for a TNT block that an explosion reached.
+pub fn short_fuse(rng: &mut crate::Rng) -> i32 {
+    rng.next_int(FUSE / 4) + FUSE / 8
+}
+
 /// Ticks every primed TNT in the store; returns the positions whose fuse ended, where the
 /// caller runs the vanilla `Explosion`.
 pub fn tick_tnt(store: &mut EntityStore, blocks: &impl BlockGetter) -> Vec<Vec3> {

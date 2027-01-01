@@ -2075,8 +2075,7 @@ impl RandomTicks {
                         None
                     }
                 };
-                let (mut chunk_arc, mut mask) = if let Some((arc, cached_mask, immutable)) = cached
-                {
+                let (chunk_arc, mut mask) = if let Some((arc, cached_mask, immutable)) = cached {
                     let mask = if immutable {
                         cached_mask
                     } else {
@@ -2097,6 +2096,7 @@ impl RandomTicks {
                 }
                 let mut seen_gen = world.fluid.write_gen();
                 let min_y = chunk_arc.min_y();
+                let mut chunk_arc = Some(chunk_arc);
                 let base_x = chunk.0 * 16;
                 let base_z = chunk.1 * 16;
                 // Sample and dispatch immediately: handler RNG draws precede the next position draw.
@@ -2104,16 +2104,14 @@ impl RandomTicks {
                     let sec_idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     let base_y = min_y + sec_idx as i32 * 16;
-                    let mut section = chunk_arc.sections().get(sec_idx).map(|s| s.blocks());
+                    let mut section = section_blocks(chunk_arc.as_ref(), sec_idx);
                     for _ in 0..speed {
                         // `next_int(4096)` is `(next_u64() & 4095) as i32`.
                         let index = (self.rng.next_u64() as usize) & 4095;
-                        if world.fluid.write_gen() != seen_gen {
-                            if let Some(fresh) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) {
-                                chunk_arc = fresh;
-                            }
+                        if chunk_arc.is_none() || world.fluid.write_gen() != seen_gen {
+                            chunk_arc = world.fluid.cached_chunk_arc(chunk.0, chunk.1);
                             seen_gen = world.fluid.write_gen();
-                            section = chunk_arc.sections().get(sec_idx).map(|s| s.blocks());
+                            section = section_blocks(chunk_arc.as_ref(), sec_idx);
                         }
                         let Some(blocks) = section else {
                             continue;
@@ -2136,6 +2134,9 @@ impl RandomTicks {
                             base_z + ((index >> 4) & 15) as i32,
                         );
                         world.starts(Some((pos, state)));
+                        // A chunk that is held here would be copied whole by the first write.
+                        section = None;
+                        chunk_arc = None;
                         if action & ACTION_EGG != 0 {
                             // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
                             use ferrite_entity::turtle::HatchStep;
@@ -2194,6 +2195,13 @@ impl RandomTicks {
         }
         turtle_eggs
     }
+}
+
+fn section_blocks(
+    chunk: Option<&Arc<ferrite_world::Chunk>>,
+    index: usize,
+) -> Option<&ferrite_world::PalettedContainer> {
+    chunk?.sections().get(index).map(|s| s.blocks())
 }
 
 #[cfg(test)]
