@@ -4424,10 +4424,21 @@ mod tests {
 
     use super::*;
 
+    /// The packet body of a chunk.
     async fn ready(source: &Arc<AnvilChunkSource>, x: i32, z: i32, biome: i32) -> Arc<[u8]> {
+        ready_frame(source, x, z, biome).await.raw()
+    }
+
+    /// The compressed packet that every viewer of a chunk shares.
+    async fn ready_frame(
+        source: &Arc<AnvilChunkSource>,
+        x: i32,
+        z: i32,
+        biome: i32,
+    ) -> Arc<SharedFrame> {
         for _ in 0..500 {
-            match source.get(x, z, biome) {
-                Some(Ok(packet)) => return packet,
+            match source.get_frame(x, z, biome) {
+                Some(Ok(frame)) => return frame,
                 Some(Err(error)) => panic!("chunk ({x}, {z}) failed: {error}"),
                 None => tokio::time::sleep(std::time::Duration::from_millis(2)).await,
             }
@@ -4649,14 +4660,14 @@ mod tests {
     async fn two_players_share_one_encoded_packet() {
         let source = AnvilChunkSource::new_memory();
         source.prefetch(0, 0, 0);
-        let first = ready(&source, 0, 0, 0).await;
-        let second = ready(&source, 0, 0, 0).await;
+        let first = ready_frame(&source, 0, 0, 0).await;
+        let second = ready_frame(&source, 0, 0, 0).await;
 
         assert!(
             Arc::ptr_eq(&first, &second),
             "both players must receive the same cached bytes"
         );
-        assert_eq!(&*first, encode_uncached(&source, 0, 0, 0));
+        assert_eq!(&*first.raw(), encode_uncached(&source, 0, 0, 0));
         let stats = source.cache_stats();
         assert_eq!(stats.encodes, 1, "{stats:?}");
         assert!(stats.hits >= 2, "{stats:?}");
@@ -4746,7 +4757,7 @@ mod tests {
     async fn block_change_invalidates_only_the_edited_chunk() {
         let source = AnvilChunkSource::new_memory();
         let edited_before = ready(&source, 0, 0, 0).await;
-        let neighbour = ready(&source, 1, 0, 0).await;
+        let neighbour = ready_frame(&source, 1, 0, 0).await;
         assert_eq!(source.cache_stats().encodes, 2);
 
         let stone = source
@@ -4765,7 +4776,7 @@ mod tests {
             &*edited_before, &*edited_after,
             "an edited chunk must not keep serving its old packet"
         );
-        let neighbour_after = ready(&source, 1, 0, 0).await;
+        let neighbour_after = ready_frame(&source, 1, 0, 0).await;
         assert!(Arc::ptr_eq(&neighbour, &neighbour_after));
         assert_eq!(
             source.cache_stats().encodes,
@@ -4900,9 +4911,11 @@ mod tests {
     async fn block_entity_change_reaches_a_viewer_after_a_cache_hit() {
         let source = AnvilChunkSource::new_memory();
         let pos = [3, 70, 4];
-        let original = ready(&source, 0, 0, 0).await;
+        let original = ready_frame(&source, 0, 0, 0).await;
         // Cache hit: the packet is shared before any edit.
-        assert!(Arc::ptr_eq(&original, &ready(&source, 0, 0, 0).await));
+        let again = ready_frame(&source, 0, 0, 0).await;
+        assert!(Arc::ptr_eq(&original, &again));
+        let original = original.raw();
 
         source
             .update_block_entity(pos[0], pos[1], pos[2], |slot| {
@@ -4910,9 +4923,11 @@ mod tests {
                 (true, ())
             })
             .unwrap();
-        let first = ready(&source, 0, 0, 0).await;
+        let first = ready_frame(&source, 0, 0, 0).await;
+        let again = ready_frame(&source, 0, 0, 0).await;
+        assert!(Arc::ptr_eq(&first, &again));
+        let first = first.raw();
         assert_ne!(&*original, &*first, "viewer still got the pre-edit packet");
-        assert!(Arc::ptr_eq(&first, &ready(&source, 0, 0, 0).await));
         assert_eq!(source.cache_stats().invalidations, 1);
 
         // A second edit of the now-dirty chunk replaces the cached packet again.
