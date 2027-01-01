@@ -27640,7 +27640,6 @@ impl Region {
             center[1] + radius,
             center[2] + radius,
         );
-        let mut chained = Vec::new();
         // What hangs on a wall survives a blast that starts in water.
         let drenched = source
             .block(
@@ -27731,17 +27730,14 @@ impl Region {
                     flags.set(ferrite_entity::Flags::NEEDS_SYNC, true);
                 }
             }
-            // An explosion breaks any end crystal it reaches, and that one blows up too.
-            if ferrite_entity::dragon::is_crystal(&self.entities, key) {
-                if let Some(flags) = self.entities.flags_mut(key) {
-                    flags.set(ferrite_entity::Flags::REMOVED, true);
-                }
-                chained.push((pos, self.entities.data(key).map(|data| data.uuid)));
+            // `EndCrystal.hurtServer`: a blast only takes an end crystal away.
+            if damage > 0.0
+                && ferrite_entity::dragon::is_crystal(&self.entities, key)
+                && let Some(flags) = self.entities.flags_mut(key)
+                && !flags.has(ferrite_entity::Flags::INVULNERABLE)
+            {
+                flags.set(ferrite_entity::Flags::REMOVED, true);
             }
-        }
-        for (pos, crystal) in chained {
-            self.exploding = crystal;
-            self.explode_by_decay([pos.x, pos.y + 1.0, pos.z], 6.0, true, killer, decay, ctx);
         }
         if !breaks {
             self.explosion_effects(center, power, 0, &player_knockbacks);
@@ -37623,6 +37619,32 @@ mod tests {
                     .collect();
                 assert_eq!(blown, [(lights && griefing, griefing)]);
             }
+        }
+    }
+
+    /// `EndCrystal.hurtServer`: an explosion only takes an end crystal away.
+    #[tokio::test]
+    async fn a_blast_takes_end_crystals_without_blowing_them_up() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        // Out of reach of the blast, in reach of the one a crystal would make.
+        source.set_block(14, 66, 8, stone).unwrap();
+        for (x, invulnerable, stays) in
+            [(11.5, false, false), (11.5, true, true), (1.5, false, true)]
+        {
+            let mut region = Region::default();
+            region.held_chunks.insert(ChunkPos(0, 0), 1);
+            let at = ferrite_math::Vec3::new(x, 66.0, 8.5);
+            let key = (region.entities).insert(ferrite_entity::dragon::new_crystal(at));
+            (region.entities.flags_mut(key).unwrap()).set(Flags::INVULNERABLE, invulnerable);
+            region.explode([8.5, 66.5, 8.5], 2.0, true, &ctx);
+            assert_eq!(
+                !region.entities.flags(key).unwrap().has(Flags::REMOVED),
+                stays
+            );
+            assert!(region.queued_explosions.is_empty());
+            assert_eq!(source.block(14, 66, 8), Some(stone as _));
         }
     }
 

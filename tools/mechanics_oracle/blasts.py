@@ -80,6 +80,16 @@ def no_griefing(server, kind):
         server.run("gamerule mob_griefing true")
 
 
+def chain(server, distance):
+    """TNT beside an end crystal; only the TNT blows up."""
+    clean(server)
+    server.run(f"summon end_crystal {8.5 + distance} {Y} 8.5 {{ShowBottom:0b}}")
+    server.run(f"summon tnt 8.5 {Y} 8.5 {{fuse:1}}")
+    server.step(4)
+    there = "passed" in server.run("execute if entity @e[type=end_crystal]")
+    return *broken(server), there, ""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--official", default=str(ROOT / "vanilla/26.3/server.jar"))
@@ -99,6 +109,7 @@ def main():
                 rows = [(f"fireball {name}", fireball, nbt) for name, nbt in FIREBALLS.items()]
                 rows += [(f"crystal, {name}", hit, name) for name in HITS]
                 rows += [(f"{thrown}, no mob_griefing", no_griefing, thrown) for thrown in ("fireball", "wither_skull")]
+                rows += [(f"TNT {far} blocks from a crystal", chain, far) for far in (3, 6, 9)]
                 for name, blast, what in rows:
                     counts, fires, second, answers = zip(*(blast(server, what) for _ in range(args.runs)))
                     print(f"{kind} | {name} | {min(counts)}-{max(counts)} | {min(fires)}-{max(fires)} | {sorted(set(second))} | "
