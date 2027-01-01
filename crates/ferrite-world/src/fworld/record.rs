@@ -104,6 +104,63 @@ pub(super) fn eof_is_truncated(error: std::io::Error) -> BlobError {
     }
 }
 
+/// Has the disk start on what was written while the rest is still being copied. Without it all of
+/// the blob waits for the final sync, which alone makes it durable.
+struct EarlyWriteback<'a> {
+    file: &'a mut File,
+    written: u64,
+    started: u64,
+}
+
+impl<'a> EarlyWriteback<'a> {
+    const STEP: u64 = 8 * 1024 * 1024;
+
+    /// `file` is empty and nobody else writes to it.
+    fn new(file: &'a mut File) -> Self {
+        Self {
+            file,
+            written: 0,
+            started: 0,
+        }
+    }
+}
+
+impl Write for EarlyWriteback<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let count = self.file.write(buf)?;
+        self.written += count as u64;
+        let pending = self.written - self.started;
+        if pending >= Self::STEP {
+            start_writeback(self.file, self.started, pending);
+            self.started = self.written;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Only a hint: a file system without it writes everything in the sync, as before.
+#[cfg(target_os = "linux")]
+fn start_writeback(file: &File, offset: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and the call takes no
+    // pointers.
+    unsafe {
+        libc::sync_file_range(
+            file.as_raw_fd(),
+            offset as libc::off64_t,
+            len as libc::off64_t,
+            libc::SYNC_FILE_RANGE_WRITE,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_writeback(_: &File, _: u64, _: u64) {}
+
 #[derive(Debug, Clone)]
 enum Payload {
     Ram(Box<[u8]>),
@@ -248,7 +305,7 @@ impl FworldColdStore {
             .create(true)
             .truncate(true)
             .open(tmp)?;
-        let places = self.encode_indexed(&mut file)?;
+        let places = self.encode_indexed(&mut EarlyWriteback::new(&mut file))?;
         file.sync_all()?;
         if !ON_DISK {
             return Ok(None);
