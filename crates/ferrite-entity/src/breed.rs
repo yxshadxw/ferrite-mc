@@ -335,7 +335,7 @@ pub fn approach(
         state.sound_variant = crate::variant::offspring_sound_index(kind, rng);
     }
     if let Some(state) = &baby.data.mob {
-        define_metadata(&mut baby.data.metadata, &state);
+        define_metadata(&mut baby.data.metadata, state);
     }
     if kind == MobKind::Sheep {
         // `Sheep.getBreedOffspring`: the lamb's colour mixes its parents'.
@@ -344,7 +344,7 @@ pub fn approach(
             state.wool_color = color;
         }
         if let Some(state) = &baby.data.mob {
-            crate::sheep::define_metadata(&mut baby.data.metadata, &state);
+            crate::sheep::define_metadata(&mut baby.data.metadata, state);
         }
     }
     // `define_metadata` writes the default strength, so the inherited value goes in afterwards.
@@ -375,7 +375,7 @@ pub fn hatch_egg(store: &mut EntityStore, pos: Vec3, variant: Option<u8>, rng: &
             state.sound_variant = None;
         }
         if let Some(state) = &chick.data.mob {
-            define_metadata(&mut chick.data.metadata, &state);
+            define_metadata(&mut chick.data.metadata, state);
         }
         crate::mob::sync_state_metadata(&mut chick.data);
         store.insert(chick);

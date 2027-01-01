@@ -192,7 +192,7 @@ pub fn sync(store: &mut EntityStore, key: EntityKey) {
         && let Some(state) = &data.mob
         && state.kind == MobKind::Sheep
     {
-        write_metadata(&mut data.metadata, &state);
+        write_metadata(&mut data.metadata, state);
     }
 }
 

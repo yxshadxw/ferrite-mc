@@ -2108,7 +2108,7 @@ pub fn sync_state_metadata(data: &mut EntityData) {
     }
     match state.kind {
         MobKind::ZombieVillager => {
-            sync_zombie_metadata(&mut data.metadata, &state);
+            sync_zombie_metadata(&mut data.metadata, state);
             data.metadata.set(
                 ZOMBIE_VILLAGER_CONVERTING_INDEX,
                 MetaValue::Boolean(state.special_timer > 0),
@@ -2124,11 +2124,11 @@ pub fn sync_state_metadata(data: &mut EntityData) {
                 );
             }
         }
-        k if k.is_zombie_like() => sync_zombie_metadata(&mut data.metadata, &state),
+        k if k.is_zombie_like() => sync_zombie_metadata(&mut data.metadata, state),
         MobKind::EnderDragon => {
             crate::dragon::sync_metadata(&mut data.metadata, state.dragon_phase)
         }
-        MobKind::Sheep => crate::sheep::write_metadata(&mut data.metadata, &state),
+        MobKind::Sheep => crate::sheep::write_metadata(&mut data.metadata, state),
         MobKind::Creeper => {
             data.metadata.set(
                 crate::creeper::SWELL_DIR_INDEX,
@@ -2342,7 +2342,7 @@ pub fn sync_state_metadata(data: &mut EntityData) {
                 MetaValue::ChickenVariant(v),
             );
         }
-        MobKind::Turtle => crate::turtle::sync_metadata(&mut data.metadata, &state),
+        MobKind::Turtle => crate::turtle::sync_metadata(&mut data.metadata, state),
         MobKind::Hoglin => {
             data.metadata.set(
                 crate::metadata::hoglin::IMMUNE_TO_ZOMBIFICATION,
@@ -2405,8 +2405,8 @@ pub fn sync_state_metadata(data: &mut EntityData) {
                 );
             }
         }
-        k if k.is_tameable() => crate::tame::write_metadata(&mut data.metadata, &state),
-        k if k.is_equine() => crate::horse::write_metadata(&mut data.metadata, &state),
+        k if k.is_tameable() => crate::tame::write_metadata(&mut data.metadata, state),
+        k if k.is_equine() => crate::horse::write_metadata(&mut data.metadata, state),
         _ => {}
     }
     crate::variant::sync_sound_metadata(&mut data.metadata, state.kind, state.sound_variant);

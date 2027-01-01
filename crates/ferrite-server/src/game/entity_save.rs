@@ -3722,7 +3722,7 @@ mod tests {
         let mut state = ferrite_entity::allay::AllayState::given(&cake);
         state.add(cake.copy_with_count(2));
         state.cooldown = 31;
-        allay.data.allay = Some(state.clone());
+        allay.data.allay = Some(Box::new(state.clone()));
 
         let mut cube = mob::new_mob(
             MobKind::SulfurCube,
@@ -3737,7 +3737,7 @@ mod tests {
         let mut loaded = from_nbt(&to_nbt(&[allay, cube]));
         let cube_out = loaded.pop().unwrap();
         let allay_out = loaded.pop().unwrap();
-        assert_eq!(allay_out.data.allay, Some(state));
+        assert_eq!(allay_out.data.allay, Some(Box::new(state)));
         assert_eq!(cube_out.data.absorbed, vec![tnt]);
     }
 

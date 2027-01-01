@@ -44264,7 +44264,7 @@ mod sapling_growth_tests {
         let stack = ferrite_item::ItemStack::from_name("minecraft:dirt").unwrap();
         // An allay only works while it has an errand.
         region.entities.data_mut(allay_key).unwrap().allay =
-            Some(ferrite_entity::allay::AllayState::given(&stack));
+            Some(Box::new(ferrite_entity::allay::AllayState::given(&stack)));
         let item = item::new_item_stack(
             ferrite_math::Vec3::new(1.5, 100.0, 0.5),
             ferrite_math::Vec3::ZERO,
@@ -44326,7 +44326,7 @@ mod sapling_growth_tests {
         let cake = ferrite_item::ItemStack::from_name("minecraft:cake").unwrap();
         let mut state = ferrite_entity::allay::AllayState::given(&cake);
         state.add(cake);
-        region.entities.data_mut(key).unwrap().allay = Some(state);
+        region.entities.data_mut(key).unwrap().allay = Some(Box::new(state));
         region.hear_note_block([3, 99, 0]);
         let blocks = TickBlocks {
             source: Some(&source),
@@ -44385,7 +44385,7 @@ mod sapling_growth_tests {
         let dirt = ferrite_item::ItemStack::from_name("minecraft:dirt").unwrap();
         let mut state = ferrite_entity::allay::AllayState::given(&dirt);
         state.add(dirt);
-        region.entities.data_mut(key).unwrap().allay = Some(state);
+        region.entities.data_mut(key).unwrap().allay = Some(Box::new(state));
         region.hear_note_block([3, 99, 0]);
         let blocks = TickBlocks {
             source: Some(&source),
