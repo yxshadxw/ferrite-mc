@@ -208,11 +208,35 @@ pub enum GameMessage {
 /// recipients reuse one zlib compression pass instead of re-compressing per socket.
 #[derive(Debug, Clone)]
 pub struct SharedFrame {
-    pub raw: Arc<[u8]>,
+    /// The uncompressed body. A chunk keeps only `framed`, see [`shared_frame_only`].
+    raw: Option<Arc<[u8]>>,
+    raw_len: usize,
     pub framed: Arc<[u8]>,
     pub threshold: Option<usize>,
     pub level: u32,
     pub skip_incompressible: bool,
+}
+
+impl SharedFrame {
+    /// The uncompressed packet body, unpacked from the frame when only that was kept.
+    pub fn raw(&self) -> Arc<[u8]> {
+        if let Some(raw) = &self.raw {
+            return Arc::clone(raw);
+        }
+        let mut decoder = ferrite_protocol::FrameDecoder::default();
+        decoder.set_compression(self.threshold);
+        decoder.feed(&self.framed);
+        match decoder.next_frame_ref() {
+            Ok(Some(body)) => Arc::from(body),
+            // Unreachable: the frame comes from our own encoder.
+            _ => Arc::default(),
+        }
+    }
+
+    /// Length of [`Self::raw`], without unpacking anything.
+    pub fn raw_len(&self) -> usize {
+        self.raw_len
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -255,12 +279,13 @@ pub enum Outbound {
 }
 impl Outbound {
     /// Returns the uncompressed packet body bytes regardless of whether this message carries a
-    /// pre-compressed wire frame. A batch has no single body, so it returns `None`.
+    /// pre-compressed wire frame. A batch has no single body, so it returns `None`, and so does a
+    /// chunk, whose body is not kept.
     pub fn raw_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Packet(body) => Some(body),
             Self::Batch(_) | Self::SharedPacketBatch(_) => None,
-            Self::SharedFrame(shared) => Some(&shared.raw),
+            Self::SharedFrame(shared) => shared.raw.as_deref(),
             Self::SharedBatch(_) => None,
             Self::FramedBytes(_)
             | Self::SharedFramedBytes(_)
@@ -296,15 +321,27 @@ pub fn shared_frame_arc(
     encoder: &ferrite_protocol::FrameEncoder,
     raw: Arc<[u8]>,
 ) -> Arc<SharedFrame> {
-    let framed: Arc<[u8]> = encoder.encode_to_arc(&raw);
-    let (threshold, level, skip_incompressible) = encoder.compression_config();
+    let frame = frame_of(encoder, &raw);
     Arc::new(SharedFrame {
-        raw,
-        framed,
+        raw: Some(raw),
+        ..frame
+    })
+}
+/// [`shared_frame_arc`] without a copy of the body, for packets that are kept for long: every
+/// connection of the server sends the frame as it is.
+pub fn shared_frame_only(encoder: &ferrite_protocol::FrameEncoder, raw: &[u8]) -> Arc<SharedFrame> {
+    Arc::new(frame_of(encoder, raw))
+}
+fn frame_of(encoder: &ferrite_protocol::FrameEncoder, raw: &[u8]) -> SharedFrame {
+    let (threshold, level, skip_incompressible) = encoder.compression_config();
+    SharedFrame {
+        raw: None,
+        raw_len: raw.len(),
+        framed: encoder.encode_to_arc(raw),
         threshold,
         level,
         skip_incompressible,
-    })
+    }
 }
 /// Encodes and compresses `raw` once with `encoder` into an [`Outbound::SharedFrame`].
 pub fn shared_frame(encoder: &ferrite_protocol::FrameEncoder, raw: Arc<[u8]>) -> Outbound {
@@ -464,8 +501,8 @@ fn outbound_size(msg: &Outbound) -> usize {
         Outbound::Packet(body) => body.len(),
         Outbound::Batch(packets) => packets.iter().map(|body| body.len()).sum(),
         Outbound::SharedPacketBatch(packets) => packets.iter().map(|body| body.len()).sum(),
-        Outbound::SharedFrame(shared) => shared.raw.len(),
-        Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw.len()).sum(),
+        Outbound::SharedFrame(shared) => shared.raw_len(),
+        Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw_len()).sum(),
         Outbound::FramedBytes(bytes) => bytes.len(),
         Outbound::SharedFramedBytes(bytes) => bytes.len(),
         Outbound::SharedFramedBatch(chunks) => chunks.iter().map(|b| b.len()).sum(),
@@ -963,11 +1000,44 @@ mod queue_tests {
             .unwrap();
     }
 
+    #[test]
+    fn a_frame_without_its_body_gives_the_body_back() {
+        use ferrite_protocol::FrameEncoder;
+        let small = vec![7u8; 100];
+        let large: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+        // xorshift output does not compress, so the encoder stores it as it is.
+        let mut state = 1u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .take(5000)
+        .collect();
+        for threshold in [None, Some(0), Some(256)] {
+            let encoder = FrameEncoder::new_compressed(threshold, 6, true);
+            for body in [&small, &large, &noise] {
+                let whole = shared_frame_arc(&encoder, body.as_slice().into());
+                let only = shared_frame_only(&encoder, body);
+                assert_eq!(only.framed, whole.framed);
+                assert_eq!(only.raw_len(), body.len());
+                assert_eq!(&*only.raw(), body.as_slice());
+                assert_eq!(&*whole.raw(), body.as_slice());
+                assert_eq!(
+                    outbound_size(&Outbound::SharedFrame(only)),
+                    outbound_size(&Outbound::SharedFrame(whole))
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_shared_batch_is_one_message_and_releases_its_full_byte_budget() {
         let frame = |raw: &[u8]| {
             Arc::new(SharedFrame {
-                raw: Arc::from(raw),
+                raw: Some(Arc::from(raw)),
+                raw_len: raw.len(),
                 framed: Arc::from(raw),
                 threshold: None,
                 level: 0,
@@ -984,7 +1054,7 @@ mod queue_tests {
             panic!("expected a shared batch");
         };
         assert_eq!(frames.len(), 2);
-        assert_eq!(&*frames[1].raw, &[4, 5]);
+        assert_eq!(&*frames[1].raw(), &[4, 5]);
         tx.send(Outbound::Packet(Arc::from([6u8; 5].as_slice())))
             .unwrap();
     }

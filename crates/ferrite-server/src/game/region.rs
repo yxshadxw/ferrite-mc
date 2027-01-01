@@ -3652,7 +3652,7 @@ impl Player {
         let max_z = (self.pos[2] + 6.0).floor() as i32;
         for x in min_x.div_euclid(16)..=max_x.div_euclid(16) {
             for z in min_z.div_euclid(16)..=max_z.div_euclid(16) {
-                match source.get(x, z, self.biome) {
+                match source.get_frame(x, z, self.biome) {
                     None => ready = false,
                     Some(Err(error)) => {
                         tracing::error!(x,z,%error,"failed to load interaction chunk");
@@ -37042,8 +37042,8 @@ mod tests {
                 Outbound::SharedPacketBatch(packets) => {
                     packets.iter().map(|bytes| bytes.to_vec()).collect()
                 }
-                Outbound::SharedFrame(sf) => vec![sf.raw.to_vec()],
-                Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw.to_vec()).collect(),
+                Outbound::SharedFrame(sf) => vec![sf.raw().to_vec()],
+                Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw().to_vec()).collect(),
                 Outbound::FramedBytes(_)
                 | Outbound::SharedFramedBytes(_)
                 | Outbound::SharedFramedBatch(_)
@@ -37210,7 +37210,7 @@ mod tests {
             Outbound::Batch(_) | Outbound::SharedPacketBatch(_) => {
                 panic!("unexpected packet batch")
             }
-            Outbound::SharedFrame(sf) => sf.raw.to_vec(),
+            Outbound::SharedFrame(sf) => sf.raw().to_vec(),
             Outbound::SharedBatch(_) => panic!("unexpected shared batch"),
             Outbound::FramedBytes(_)
             | Outbound::SharedFramedBytes(_)

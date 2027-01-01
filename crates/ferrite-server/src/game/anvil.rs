@@ -97,7 +97,7 @@ pub(super) fn column_from_nbt_bytes(
 }
 
 use super::chunk_pool::{self, Urgency};
-use ferrite_net::game::{SharedFrame, shared_frame_arc};
+use ferrite_net::game::{SharedFrame, shared_frame_only};
 use ferrite_protocol::{Encode, FrameEncoder, Packet, VarInt, packets::play::ChunkData};
 use std::{
     path::PathBuf,
@@ -190,7 +190,7 @@ struct LazyFrame {
 struct Column {
     chunk: Arc<Chunk>,
     light: LightData,
-    /// Pre-compressed wire frame for this chunk (`frame.raw` is the raw packet body+id).
+    /// Pre-compressed wire frame for this chunk (see [`SharedFrame::raw`]).
     /// Shared across all recipients without copying per player. Empty after a save of a chunk
     /// nobody asked for since its last change; the next viewer's lookup fills it.
     frame: Arc<LazyFrame>,
@@ -1132,18 +1132,18 @@ impl AnvilChunkSource {
             let shard = self.shard(x, z).read();
             let dirty = shard.dirty.get(&(x, z))?;
             if let Some(frame) = &dirty.frame {
-                return Some(frame.raw.to_vec());
+                return Some(frame.raw().to_vec());
             }
         }
         let mut shard = self.shard(x, z).write();
         let dirty = shard.dirty.get_mut(&(x, z))?;
         if let Some(frame) = &dirty.frame {
-            return Some(frame.raw.to_vec());
+            return Some(frame.raw().to_vec());
         }
         let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
         let frame = encode_column_packet(x, z, &dirty.chunk, &dirty.light, &encoder).ok()?;
         self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-        let raw = frame.raw.to_vec();
+        let raw = frame.raw().to_vec();
         dirty.frame = Some(frame);
         Some(raw)
     }
@@ -2871,7 +2871,7 @@ impl AnvilChunkSource {
     /// background load on first use. `None` means the chunk is still loading.
     pub fn get(self: &Arc<Self>, x: i32, z: i32, biome: i32) -> Option<Result<Arc<[u8]>, String>> {
         match self.lookup(x, z, biome) {
-            Lookup::Ready(frame) => Some(Ok(Arc::clone(&frame.raw))),
+            Lookup::Ready(frame) => Some(Ok(frame.raw())),
             Lookup::Failed(error) => Some(Err(error)),
             Lookup::Loading => None,
         }
@@ -3807,7 +3807,7 @@ fn serialize_column_nbt(
     Ok(bytes)
 }
 /// Encode the complete `level_chunk_with_light` body (packet id + payload) and its pre-compressed
-/// [`SharedFrame`] once so every recipient can share both the raw (`frame.raw`) and compressed wire bytes.
+/// [`SharedFrame`] once, so that every recipient shares the compressed wire bytes.
 fn encode_column_packet(
     x: i32,
     z: i32,
@@ -3819,14 +3819,13 @@ fn encode_column_packet(
         static COL_PACKET_BUF: std::cell::RefCell<Vec<u8>> =
             std::cell::RefCell::new(Vec::with_capacity(32768));
     }
-    let raw: Arc<[u8]> = COL_PACKET_BUF.with(|cell| -> anyhow::Result<Arc<[u8]>> {
+    COL_PACKET_BUF.with(|cell| {
         let mut packet = cell.borrow_mut();
         packet.clear();
         VarInt(ChunkData::ID).encode(&mut packet);
         encode_chunk_packet_into(x, z, chunk, light, &mut packet)?;
-        Ok(Arc::from(packet.as_slice()))
-    })?;
-    Ok(shared_frame_arc(encoder, raw))
+        Ok(shared_frame_only(encoder, &packet))
+    })
 }
 /// Drop any cached packet for chunk `(x, z)` in O(1) after a block or light change.
 fn invalidate(shard: &mut CacheShard, pending: &AtomicUsize, stats: &Stats, x: i32, z: i32) {
@@ -4668,9 +4667,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let frame = out.pop().expect("the saved chunk streams").3.unwrap();
-        assert_ne!(&*frame.raw, &*before);
+        assert_ne!(&*frame.raw(), &*before);
         assert_eq!(source.cache_stats().encodes, encodes + 1);
-        assert_eq!(&*ready(&source, 0, 0, 0).await, &*frame.raw);
+        assert_eq!(&*ready(&source, 0, 0, 0).await, &*frame.raw());
         assert_eq!(source.cache_stats().encodes, encodes + 1, "encoded once");
     }
 
@@ -4696,7 +4695,7 @@ mod tests {
         }
         let frame = out.pop().expect("the chunk streams").3.unwrap();
         assert_eq!(
-            &*frame.raw,
+            &*frame.raw(),
             &*ready(&source, 0, 0, 0).await,
             "current blocks"
         );
