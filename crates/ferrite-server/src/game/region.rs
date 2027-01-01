@@ -2323,6 +2323,8 @@ pub struct Region {
     exploding: Option<Uuid>,
     /// Who lit or threw [`Self::exploding`], mobs included.
     thrower: Option<Uuid>,
+    /// The next blast leaves fires, as those of beds and large fireballs do.
+    blast_lights: bool,
     /// TNT blocks that a blast lit since the entities began to tick: they start in the next tick.
     lit_by_blasts: Vec<ferrite_entity::EntityKey>,
     /// The plugins that decide about blocks, while any does.
@@ -2566,6 +2568,7 @@ impl RegionData for Region {
             scratch_holder_positions: Vec::new(),
             explosion_source: None,
             thrower: None,
+            blast_lights: false,
             lit_by_blasts: Vec::new(),
             exploding: None,
             natural: None,
@@ -27559,6 +27562,7 @@ impl Region {
     ) {
         let exploding = self.exploding.take();
         let thrower = self.thrower.take();
+        let fire = std::mem::take(&mut self.blast_lights);
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
@@ -27739,8 +27743,17 @@ impl Region {
                 flags.set(ferrite_entity::Flags::REMOVED, true);
             }
         }
+        // The empty cells the blast passes; `ServerExplosion.createFire` may light them.
+        let mut open = Vec::new();
         if !breaks {
             self.explosion_effects(center, power, 0, &player_knockbacks);
+            if fire {
+                let world =
+                    super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking);
+                let rng = &mut self.rng;
+                super::explosion::explode_blocks(&world, center, power, rng, Some(&mut open));
+                self.light_crater(source, open, ctx);
+            }
             return;
         }
         // Destroyed blocks, with the state read before it turns into air.
@@ -27755,7 +27768,13 @@ impl Region {
         {
             let mut world =
                 super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking);
-            destroyed = super::explosion::explode_blocks(&world, center, power, &mut self.rng);
+            destroyed = super::explosion::explode_blocks(
+                &world,
+                center,
+                power,
+                &mut self.rng,
+                fire.then_some(&mut open),
+            );
             // Bukkit fires BlockExplodeEvent before any block is removed; a cancel leaves the
             // terrain untouched. The event sees the same blocks the ray cast selected.
             if let Some((hooks, policy)) = self.damage_hooks(ctx) {
@@ -27858,6 +27877,41 @@ impl Region {
             self.updates.block_changed(*pos);
         }
         self.schedule_gravity(source, &destroyed);
+        if fire {
+            open.extend_from_slice(&destroyed);
+            self.light_crater(source, open, ctx);
+        }
+    }
+
+    /// `ServerExplosion.createFire`: each cell the blast reached burns one time in three when it is
+    /// empty and stands on a full block.
+    fn light_crater(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        cells: Vec<[i32; 3]>,
+        ctx: &TickContext,
+    ) {
+        let mut world =
+            super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
+                .with_signals(&ctx.signals);
+        for pos in cells {
+            if self.rng.next_int(3) != 0 {
+                continue;
+            }
+            let [x, y, z] = pos;
+            let block = |y| super::neighbors::BlockWorld::block(&world, x, y, z);
+            let solid = |state| ferrite_data::block_props::get(state).is_solid_render;
+            if block(y).is_some_and(|state| ferrite_data::block_props::get(state).is_air)
+                && block(y - 1).is_some_and(solid)
+                && let Some(state) = super::fire::placement_state(&world, pos)
+                && self.may_light(pos, "EXPLOSION", None, serde_json::Value::Null)
+            {
+                ferrite_fluid::FluidWorld::set_block(&mut world, x, y, z, u32::from(state));
+                let delay = super::fire::tick_delay(&mut self.rng);
+                self.fire.schedule(pos, delay);
+                self.updates.block_changed(pos);
+            }
+        }
     }
     /// Spawns what a player threw (Q, clicks outside a screen, overflowing crafts) as item
     /// entities in front of it. The entities carry the stacks' components.
@@ -29167,35 +29221,13 @@ impl Region {
             }
         }
         stage!("explosions");
-        // Vanilla `BedBlock.explodeBed` runs the ordinary `Explosion` and leaves fire behind.
         for (center, power, fire, breaks, killer, exploding) in explosions {
             (self.exploding, self.thrower) = match exploding {
                 Some((id, thrower)) => (Some(id), thrower),
                 None => (None, None),
             };
+            self.blast_lights = fire;
             self.explode_by(center, power, breaks, killer, ctx);
-            if fire && let Some(source) = ctx.source.as_deref() {
-                let pos = [
-                    center[0].floor() as i32,
-                    center[1].floor() as i32,
-                    center[2].floor() as i32,
-                ];
-                let mut world =
-                    super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
-                        .with_signals(&ctx.signals);
-                if let Some(state) = super::fire::placement_state(&world, pos)
-                    && self.may_light(pos, "EXPLOSION", None, serde_json::Value::Null)
-                {
-                    ferrite_fluid::FluidWorld::set_block(
-                        &mut world,
-                        pos[0],
-                        pos[1],
-                        pos[2],
-                        u32::from(state),
-                    );
-                    self.updates.block_changed(pos);
-                }
-            }
         }
         self.hear_events(ctx, true);
         stage!("buttons-and-block-updates");
@@ -37619,6 +37651,40 @@ mod tests {
                     .collect();
                 assert_eq!(blown, [(lights && griefing, griefing)]);
             }
+        }
+    }
+
+    /// `ServerExplosion.createFire`: about every third empty cell over a full block burns, cells
+    /// that were empty before included, and only when the blast lights fires.
+    #[tokio::test]
+    async fn a_blast_that_lights_fires_burns_its_crater() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let bedrock = u32::from(ferrite_data::blocks::default_state("bedrock").unwrap());
+        for lights in [false, true] {
+            let mut burning = 0;
+            for _ in 0..8 {
+                for (x, z) in (2..15).flat_map(|x| (2..15).map(move |z| (x, z))) {
+                    source.set_block(x, 65, z, bedrock).unwrap();
+                    source.set_block(x, 66, z, 0).unwrap();
+                }
+                let mut region = Region::default();
+                region.held_chunks.insert(ChunkPos(0, 0), 1);
+                region.blast_lights = lights;
+                region.explode([8.5, 66.5, 8.5], 2.0, true, &ctx);
+                assert!(!region.blast_lights);
+                burning += (2..15)
+                    .flat_map(|x| (2..15).map(move |z| (x, z)))
+                    .filter(|&(x, z)| {
+                        (source.block(x, 66, z))
+                            .and_then(|state| ferrite_data::blocks::state(state as u16))
+                            .is_some_and(|(name, _)| name == "minecraft:fire")
+                    })
+                    .count();
+            }
+            assert_eq!(burning > 0, lights, "{burning}");
+            // The blast reaches some forty cells of the floor, eight times.
+            assert!(burning < 200, "{burning}");
         }
     }
 
