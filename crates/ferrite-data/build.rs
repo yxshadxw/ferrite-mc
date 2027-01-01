@@ -1015,8 +1015,7 @@ fn gen_entity_props(path: &Path) -> String {
              pub const ENTITY_TYPE_COUNT: usize = 0;\n\n",
         );
         out.push_str("static ENTITY_TYPES: &[EntityProps] = &[];\n\n");
-        out.push_str("/// `(key, protocol id)` sorted by key for binary search.\n");
-        out.push_str("static ENTITY_BY_NAME: &[(&str, u16)] = &[];\n");
+        out.push_str("fn entity_id_by_name(_name: &str) -> Option<u16> { None }\n");
         return out;
     }
 
@@ -1199,13 +1198,22 @@ fn gen_entity_props(path: &Path) -> String {
     }
     out.push_str("];\n\n");
 
-    by_name.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    out.push_str("/// `(key, protocol id)` sorted by key for binary search.\n");
-    out.push_str("static ENTITY_BY_NAME: &[(&str, u16)] = &[\n");
+    let mut by_length: BTreeMap<usize, BTreeMap<&str, u16>> = BTreeMap::new();
     for (key, id) in by_name {
-        writeln!(out, "    ({}, {id}),", literal(key)).expect("writing to a String cannot fail");
+        let name = key.strip_prefix("minecraft:").unwrap_or(key);
+        let previous = by_length.entry(name.len()).or_default().insert(name, id);
+        assert!(previous.is_none(), "duplicate entity name {name}");
     }
-    out.push_str("];\n");
+    out.push_str("fn entity_id_by_name(name: &str) -> Option<u16> {\n    match name.len() {\n");
+    for (len, names) in by_length {
+        writeln!(out, "        {len} => match name {{").expect("writing to a String cannot fail");
+        for (name, id) in names {
+            writeln!(out, "            {} => Some({id}),", literal(name))
+                .expect("writing to a String cannot fail");
+        }
+        out.push_str("            _ => None,\n        },\n");
+    }
+    out.push_str("        _ => None,\n    }\n}\n");
 
     out
 }

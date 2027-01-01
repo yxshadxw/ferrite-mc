@@ -5,8 +5,8 @@
 //! `vanilla/26.3/generated/`. When that directory is missing, the build fails with a pointer to
 //! `python tools/fetch_vanilla.py`, which produces it.
 //!
-//! All lookups are binary searches over tables sorted at generation time; nothing is built or
-//! allocated at runtime, and names are accepted with or without the `minecraft:` namespace.
+//! Lookup tables are prepared at build time. Names are accepted with or without the
+//! `minecraft:` namespace.
 
 /// Strips an optional `minecraft:` namespace so lookups accept both spellings of a name.
 #[inline]
@@ -501,11 +501,22 @@ pub mod entity_props {
 
     /// Properties of an entity type by name, with or without `"minecraft:"`.
     pub fn by_name(name: &str) -> Option<&'static EntityProps> {
-        let name = super::key(name);
-        let index = ENTITY_BY_NAME
-            .binary_search_by(|(key, _)| super::key(key).cmp(name))
-            .ok()?;
-        ENTITY_BY_NAME.get(index).map(|(_, id)| get(*id))
+        entity_id_by_name(super::key(name)).map(get)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn lookup_agrees_with_the_id_table_for_both_spellings() {
+        for props in ENTITY_TYPES {
+            assert_eq!(by_name(props.key).map(|found| found.id), Some(props.id));
+            assert_eq!(
+                by_name(super::key(props.key)).map(|found| found.id),
+                Some(props.id)
+            );
+        }
+        assert!(by_name("other:player").is_none());
+        assert!(by_name("minecraft:minecraft:player").is_none());
+        assert!(by_name("minecraft:").is_none());
     }
 
     /// Base value of one of an entity type's default attributes, e.g.

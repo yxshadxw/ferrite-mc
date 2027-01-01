@@ -435,6 +435,37 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Self; 17] = [
+        Self::Arrow,
+        Self::Snowball,
+        Self::Egg,
+        Self::EnderPearl,
+        Self::Fireball,
+        Self::SmallFireball,
+        Self::DragonFireball,
+        Self::WitherSkull,
+        Self::ShulkerBullet,
+        Self::SpectralArrow,
+        Self::Trident,
+        Self::LlamaSpit,
+        Self::ExperienceBottle,
+        Self::WindCharge,
+        Self::BreezeWindCharge,
+        Self::SplashPotion,
+        Self::LingeringPotion,
+    ];
+
+    fn entity_types() -> &'static [u16; Self::ALL.len()] {
+        static IDS: OnceLock<[u16; Kind::ALL.len()]> = OnceLock::new();
+        IDS.get_or_init(|| {
+            Kind::ALL.map(|kind| {
+                ferrite_data::entity_props::by_name(kind.entity_name())
+                    .expect("vanilla has the projectile entity types")
+                    .id
+            })
+        })
+    }
+
     pub fn entity_name(self) -> &'static str {
         match self {
             Self::Arrow => "arrow",
@@ -482,9 +513,7 @@ impl Kind {
     }
 
     pub fn entity_type(self) -> u16 {
-        ferrite_data::entity_props::by_name(self.entity_name())
-            .expect("vanilla has the projectile entity types")
-            .id
+        Self::entity_types()[self as usize]
     }
 }
 
@@ -529,27 +558,20 @@ fn thrown_egg_variant(data: &EntityData) -> Option<u8> {
 
 /// Which projectile `data` is, when its type is one of ours.
 pub fn kind_of(data: &EntityData) -> Option<Kind> {
-    [
-        Kind::Arrow,
-        Kind::Snowball,
-        Kind::Egg,
-        Kind::EnderPearl,
-        Kind::Fireball,
-        Kind::SmallFireball,
-        Kind::DragonFireball,
-        Kind::WitherSkull,
-        Kind::ShulkerBullet,
-        Kind::SpectralArrow,
-        Kind::Trident,
-        Kind::LlamaSpit,
-        Kind::ExperienceBottle,
-        Kind::WindCharge,
-        Kind::BreezeWindCharge,
-        Kind::SplashPotion,
-        Kind::LingeringPotion,
-    ]
-    .into_iter()
-    .find(|kind| kind.entity_type() == data.kind)
+    static BY_TYPE: OnceLock<Box<[Option<Kind>]>> = OnceLock::new();
+    let table = BY_TYPE.get_or_init(|| {
+        let max = Kind::ALL
+            .iter()
+            .map(|kind| usize::from(kind.entity_type()))
+            .max()
+            .unwrap_or(0);
+        let mut table = vec![None; max + 1];
+        for kind in Kind::ALL {
+            table[usize::from(kind.entity_type())] = Some(kind);
+        }
+        table.into_boxed_slice()
+    });
+    table.get(usize::from(data.kind)).copied().flatten()
 }
 
 /// A llama's spit: an arrow in flight for one point of damage.
@@ -1900,6 +1922,17 @@ mod tests {
 
     fn spawn_arrow_from(store: &mut EntityStore, pos: Vec3, vel: Vec3, owner: Uuid) -> EntityKey {
         store.insert(new_arrow(pos, vel, 4.0, Some(owner), &mut Rng::new(1)))
+    }
+
+    #[test]
+    fn kind_table_matches_every_projectile_entity_type() {
+        for kind in Kind::ALL {
+            let mut data =
+                EntityData::new(allocate_id(), random_uuid(), kind.entity_type(), 0.25, 0.25);
+            assert_eq!(kind_of(&data), Some(kind));
+            data.kind = ferrite_data::entity_props::by_name("cow").unwrap().id;
+            assert_eq!(kind_of(&data), None);
+        }
     }
 
     #[test]
