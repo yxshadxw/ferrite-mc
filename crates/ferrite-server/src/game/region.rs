@@ -1342,7 +1342,7 @@ pub struct TickContext {
     /// Every online player's sent chunks and connection; reaches players that left the region.
     pub tracking: Tracking,
     /// Online player positions, shared as snapshots across region boundaries.
-    pub positions: Arc<Mutex<HashMap<Uuid, [f64; 3]>>>,
+    pub positions: Arc<Mutex<FxMap<Uuid, [f64; 3]>>>,
     /// World blocks, for entity physics.
     pub source: Option<Arc<super::anvil::AnvilChunkSource>>,
     /// The dimension this world runs, for bed and fire rules.
@@ -1424,7 +1424,7 @@ fn spawn_allowed(
 /// stable order keeps those hints valid from tick to tick. A leaver is replaced by the last
 /// key (`swap_remove`) rather than shifting every later key down by one: players cross region
 /// borders constantly, and a shift invalidated the hint of roughly half the pairings each time.
-fn sync_viewer_order<V>(order: &mut Vec<Uuid>, present: &HashMap<Uuid, V>) {
+fn sync_viewer_order<V>(order: &mut Vec<Uuid>, present: &FxMap<Uuid, V>) {
     let mut i = 0;
     while i < order.len() {
         if present.contains_key(&order[i]) {
@@ -1517,7 +1517,7 @@ mod spawn_range_tests {
     }
 }
 
-fn player_anger_targets(players: &HashMap<Uuid, Player>) -> Vec<(Uuid, ferrite_math::Vec3)> {
+fn player_anger_targets(players: &FxMap<Uuid, Player>) -> Vec<(Uuid, ferrite_math::Vec3)> {
     players
         .iter()
         .map(|(uuid, player)| {
@@ -1958,7 +1958,7 @@ pub struct Player {
     pub plugins: Option<Arc<dyn crate::game::plugin_types::ServerHooks>>,
     /// What a failed plugin event means for the action it guards.
     pub plugin_event_errors: PluginEventPolicy,
-    pub positions: Arc<Mutex<HashMap<Uuid, [f64; 3]>>>,
+    pub positions: Arc<Mutex<FxMap<Uuid, [f64; 3]>>>,
     pub tracking: Tracking,
     pub source: Option<Arc<super::anvil::AnvilChunkSource>>,
     /// Directory this player's state is saved to on leave; `None` keeps nothing (test worlds).
@@ -2171,7 +2171,7 @@ pub struct Region {
     pub raids: super::raid::RaidManager,
     /// Trial spawners whose block this region holds.
     pub trial_spawners: super::trial_spawner::TrialSpawnerManager,
-    pub players: HashMap<Uuid, Player>,
+    pub players: FxMap<Uuid, Player>,
     pub entities: EntityStore,
     pub(crate) generator: FlatGenerator,
     pub(super) fluid_ticks: ferrite_fluid::FluidTicks,
@@ -2457,7 +2457,7 @@ impl RegionData for Region {
             pending_mob_effects: Vec::new(),
             raids: self.raids.split(in_sections),
             trial_spawners: self.trial_spawners.split(in_sections),
-            players: HashMap::new(),
+            players: FxMap::default(),
             rng: Rng::default(),
             beacon_clock: 0,
             universal_anger: self.universal_anger,
@@ -9474,13 +9474,13 @@ enum MobEffectNotice {
     Removed(i32),
 }
 
-fn deliver(players: &HashMap<Uuid, Player>, ctx: &TickContext, viewer: ViewerKey, bytes: &[u8]) {
+fn deliver(players: &FxMap<Uuid, Player>, ctx: &TickContext, viewer: ViewerKey, bytes: &[u8]) {
     let packet: Arc<[u8]> = bytes.to_vec().into();
     deliver_arc(players, ctx, viewer, &packet);
 }
 
 fn deliver_arc(
-    players: &HashMap<Uuid, Player>,
+    players: &FxMap<Uuid, Player>,
     ctx: &TickContext,
     (uuid, session): ViewerKey,
     bytes: &Arc<[u8]>,
@@ -32166,7 +32166,7 @@ mod tests {
     #[test]
     fn viewer_order_is_stable_across_map_churn_and_tracks_membership() {
         let id = Uuid::from_u128;
-        let mut map: HashMap<Uuid, u8> = (1..=64).map(|n| (id(n), 0)).collect();
+        let mut map: FxMap<Uuid, u8> = (1..=64).map(|n| (id(n), 0)).collect();
         let mut order = Vec::new();
         sync_viewer_order(&mut order, &map);
         assert_eq!(order.len(), 64);

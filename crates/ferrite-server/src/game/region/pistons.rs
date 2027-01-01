@@ -55,7 +55,7 @@ impl BlockGetter for Pushed<'_, '_> {
 #[derive(Default)]
 struct Shoves {
     entities: HashMap<EntityKey, [f64; 3]>,
-    players: HashMap<Uuid, [f64; 3]>,
+    players: FxMap<Uuid, [f64; 3]>,
 }
 
 /// `Entity.limitPistonMovement` of a push along one axis.

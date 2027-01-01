@@ -4,7 +4,7 @@
 //! `MaxNearbyEntities`, `RequiredPlayerRange`, `SpawnRange`, `SpawnData.entity.id`) directly
 //! inside loaded chunk block entities so state persists across restarts and region splits.
 
-use std::collections::HashMap;
+use super::fx::FxMap;
 
 use ferrite_entity::mob::{self, MobKind};
 use ferrite_entity::physics::BlockGetter;
@@ -177,7 +177,7 @@ fn tick_spawner_nbt(
 /// Ticks vanilla `minecraft:mob_spawner` block entities in loaded chunks near active players.
 pub(crate) fn tick_mob_spawners(
     entities: &mut EntityStore,
-    players: &HashMap<Uuid, Player>,
+    players: &FxMap<Uuid, Player>,
     rng: &mut Rng,
     blocks: &impl BlockGetter,
     source: Option<&AnvilChunkSource>,
@@ -269,7 +269,7 @@ fn tick_mob_spawners_for_positions(
 /// unconfigured spawner and spawn nothing.
 pub(crate) fn tick_spawner_minecarts(
     entities: &mut EntityStore,
-    players: &HashMap<Uuid, Player>,
+    players: &FxMap<Uuid, Player>,
     rng: &mut Rng,
     blocks: &impl BlockGetter,
     peaceful: bool,

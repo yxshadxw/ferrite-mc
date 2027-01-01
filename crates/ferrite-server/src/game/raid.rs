@@ -7,7 +7,7 @@
 //! that holds its village; `split`/`merge` move it with that region. Raider deaths are ordinary
 //! mob deaths, so the existing AI, loot and metadata paths apply.
 
-use std::collections::HashMap;
+use super::fx::FxMap;
 use std::path::{Path, PathBuf};
 
 use ferrite_entity::effect::{Effect, MobEffectInstance};
@@ -207,7 +207,7 @@ impl RaidManager {
     pub fn tick(
         &mut self,
         store: &mut EntityStore,
-        players: &mut HashMap<Uuid, Player>,
+        players: &mut FxMap<Uuid, Player>,
         rng: &mut Rng,
         blocks: &impl BlockGetter,
         dimension: Dimension,
@@ -288,7 +288,7 @@ impl RaidManager {
     fn start_ready(
         &mut self,
         store: &mut EntityStore,
-        players: &mut HashMap<Uuid, Player>,
+        players: &mut FxMap<Uuid, Player>,
         rng: &mut Rng,
         blocks: &impl BlockGetter,
         dimension: Dimension,
@@ -739,7 +739,7 @@ fn entity_key(store: &EntityStore, uuid: Uuid) -> Option<EntityKey> {
         .find(|&key| store.data(key).is_some_and(|data| data.uuid == uuid))
 }
 
-fn begin_victory(raid: &mut Raid, store: &mut EntityStore, players: &mut HashMap<Uuid, Player>) {
+fn begin_victory(raid: &mut Raid, store: &mut EntityStore, players: &mut FxMap<Uuid, Player>) {
     raid.status = RaidStatus::Victory;
     raid.ticks = 0;
     for &uuid in &raid.spawned {
@@ -932,7 +932,7 @@ mod tests {
     fn an_empty_manager_does_no_work() {
         let mut manager = RaidManager::default();
         let mut store = EntityStore::default();
-        let mut players = HashMap::new();
+        let mut players = FxMap::default();
         let mut rng = Rng::new(1);
         manager.tick(
             &mut store,
@@ -953,7 +953,7 @@ mod tests {
             .raids
             .push(Raid::new([0, 64, 0], Dimension::Overworld, 0, 2));
         let mut store = EntityStore::default();
-        let mut players = HashMap::new();
+        let mut players = FxMap::default();
         let mut rng = Rng::new(1);
         manager.tick(
             &mut store,

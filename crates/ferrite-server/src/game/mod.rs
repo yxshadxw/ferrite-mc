@@ -2927,7 +2927,7 @@ async fn run(
         mut signals,
     } = channels;
     let tracking: region::Tracking = Arc::default();
-    let positions = Arc::new(Mutex::new(HashMap::new()));
+    let positions = Arc::new(Mutex::new(fx::FxMap::default()));
 
     let LoopMetrics {
         game_rules,
@@ -6421,7 +6421,7 @@ struct CommandRuntime<'a> {
     admin: &'a mut Option<Arc<AdminLists>>,
     saving: &'a mut bool,
     mailboxes: &'a fx::FxMap<Uuid, (u64, Mailbox, OutboundSender)>,
-    positions: &'a Arc<Mutex<HashMap<Uuid, [f64; 3]>>>,
+    positions: &'a Arc<Mutex<fx::FxMap<Uuid, [f64; 3]>>>,
     profiler: &'a Arc<profile::Profiler>,
     source: &'a Option<Arc<anvil::AnvilChunkSource>>,
     stop: &'a tokio::sync::watch::Sender<bool>,
