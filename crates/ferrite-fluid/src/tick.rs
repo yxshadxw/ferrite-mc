@@ -590,7 +590,7 @@ impl FluidTicks {
             if sources < 3 {
                 return;
             }
-        } else if !current.source && self.hole(world, pos, current.kind) {
+        } else if !current.source && hole(world, pos, current.kind) {
             return;
         }
         let drop = if current.kind == FluidKind::Lava && !world.ultrawarm() {
@@ -615,6 +615,7 @@ impl FluidTicks {
         }; 4];
         let mut choice_len = 0usize;
         let mut best = u32::MAX;
+        let mut slopes = Slopes::new(pos, current.kind);
         for d in SIDES {
             let Some(n) = offset(pos, d) else { continue };
             let next = get_new_liquid_with_rules(
@@ -631,14 +632,14 @@ impl FluidTicks {
             if !self.can_explore(world, pos, n, current.kind, next.source) {
                 continue;
             }
-            let score = if self.hole(world, n, current.kind) {
+            let score = if slopes.hole(world, d) {
                 0
             } else if best == 0 {
                 // A depth-0 hole already won; any slope search returns >= 1 and cannot tie or beat 0.
                 continue;
             } else {
                 // Any slope distance > `best` cannot tie or beat `best`, so cap DFS at `limit.min(best)`.
-                self.slope(world, n, pos, current.kind, 1, limit.min(best))
+                slopes.distance(world, d, limit.min(best))
             };
             if score < best {
                 choice_len = 0;
@@ -731,43 +732,130 @@ impl FluidTicks {
             && can_hold_fluid_as(target, kind, source)
             && can_pass_at(w, from, to, direction(from, to))
     }
-    fn hole(&self, w: &impl FluidWorld, pos: Position, kind: FluidKind) -> bool {
-        let Some(below) = offset(pos, (0, -1, 0)) else {
+}
+
+/// `FlowingFluid.isWaterHole`: whether a liquid at `pos` would run down.
+fn hole(w: &impl FluidWorld, pos: Position, kind: FluidKind) -> bool {
+    let Some(below) = offset(pos, (0, -1, 0)) else {
+        return false;
+    };
+    let target = block(w, below);
+    can_pass_at(w, pos, below, Direction::Down)
+        && (fluid_state(target).kind == kind || can_hold_fluid_as(target, kind, false))
+}
+
+/// The farthest column a slope search looks at, counted from the cell that spreads.
+const REACH: i32 = 5;
+const WIDTH: i32 = 2 * REACH + 1;
+const COLUMNS: usize = (WIDTH * WIDTH) as usize;
+
+/// What a slope search found out about a column, kept as bits.
+const ASKED_ENTER: u8 = 1 << 0;
+const ENTER: u8 = 1 << 1;
+const ASKED_HOLE: u8 = 1 << 2;
+const HOLE: u8 = 1 << 3;
+const ASKED_OPEN: u8 = 1 << 4;
+const OPEN: u8 = 1 << 5;
+
+/// `FlowingFluid.getSlopeDistance` from one cell, for all of its sides.
+///
+/// Vanilla walks every path of up to four steps and keeps what it read in a `SpreadContext`. Only
+/// the length of the shortest path counts, so this looks at the cells step by step instead: each
+/// is looked at once, however many paths lead there.
+struct Slopes {
+    from: Position,
+    kind: FluidKind,
+    known: [u8; COLUMNS],
+}
+
+impl Slopes {
+    fn new(from: Position, kind: FluidKind) -> Self {
+        Self {
+            from,
+            kind,
+            known: [0; COLUMNS],
+        }
+    }
+
+    fn index((x, _, z): Position) -> usize {
+        ((z + REACH) * WIDTH + x + REACH) as usize
+    }
+
+    /// Whether the cell `at` steps away is a hole.
+    fn hole(&mut self, w: &impl FluidWorld, at: Position) -> bool {
+        let index = Self::index(at);
+        if self.known[index] & ASKED_HOLE == 0 {
+            let found = offset(self.from, at).is_some_and(|pos| hole(w, pos, self.kind));
+            self.known[index] |= ASKED_HOLE | if found { HOLE } else { 0 };
+        }
+        self.known[index] & HOLE != 0
+    }
+
+    /// Whether nothing in the cell `at` steps away can keep a liquid from crossing its sides.
+    fn open(&mut self, w: &impl FluidWorld, at: Position) -> bool {
+        let index = Self::index(at);
+        if self.known[index] & ASKED_OPEN == 0 {
+            let found = offset(self.from, at)
+                .and_then(|pos| w.static_collision_shape(pos.0, pos.1, pos.2))
+                .is_some_and(<[_]>::is_empty);
+            self.known[index] |= ASKED_OPEN | if found { OPEN } else { 0 };
+        }
+        self.known[index] & OPEN != 0
+    }
+
+    /// `canPassThrough` with the flowing type, from one cell into the next.
+    fn enters(&mut self, w: &impl FluidWorld, from: Position, to: Position) -> bool {
+        let index = Self::index(to);
+        let Some(target) = offset(self.from, to) else {
             return false;
         };
-        let target = block(w, below);
-        can_pass_at(w, pos, below, Direction::Down)
-            && (fluid_state(target).kind == kind || can_hold_fluid_as(target, kind, false))
+        if self.known[index] & ASKED_ENTER == 0 {
+            let state = block(w, target);
+            let fluid = fluid_state(state);
+            let takes = (fluid.kind == FluidKind::Empty
+                || (fluid.kind == self.kind && !fluid.source))
+                && can_hold_fluid_as(state, self.kind, false);
+            self.known[index] |= ASKED_ENTER | if takes { ENTER } else { 0 };
+        }
+        self.known[index] & ENTER != 0
+            && ((self.open(w, from) && self.open(w, to))
+                || offset(self.from, from).is_some_and(|source| {
+                    can_pass_at(w, source, target, direction(source, target))
+                }))
     }
-    fn slope(
-        &self,
-        w: &impl FluidWorld,
-        pos: Position,
-        prev: Position,
-        kind: FluidKind,
-        depth: u32,
-        limit: u32,
-    ) -> u32 {
-        let mut best = u32::MAX;
-        let mut max_depth = limit;
-        for d in SIDES {
-            let Some(n) = offset(pos, d) else { continue };
-            // The slope search asks `canPassThrough` with the flowing type.
-            if n == prev || !self.can_explore(w, pos, n, kind, false) {
-                continue;
-            }
-            if self.hole(w, n, kind) {
-                return depth;
-            }
-            if depth < max_depth {
-                let candidate = self.slope(w, n, pos, kind, depth + 1, max_depth);
-                if candidate < best {
-                    best = candidate;
-                    max_depth = max_depth.min(best.saturating_sub(1));
+
+    /// The number of steps from the cell beside [`Self::from`] to the nearest hole, `u32::MAX`
+    /// when there is none within `limit` steps.
+    fn distance(&mut self, w: &impl FluidWorld, start: Position, limit: u32) -> u32 {
+        let mut seen = [false; COLUMNS];
+        let mut queue = [(0i32, 0i32, 0i32); COLUMNS];
+        queue[0] = start;
+        seen[Self::index(start)] = true;
+        let (mut next, mut end) = (0, 1);
+        for depth in 1..=limit {
+            let ring = end;
+            while next < ring {
+                let cell = queue[next];
+                next += 1;
+                for side in SIDES {
+                    let to = (cell.0 + side.0, 0, cell.2 + side.2);
+                    // A path does not turn straight back, so the first step is not to `from`.
+                    if (depth == 1 && to == (0, 0, 0))
+                        || seen[Self::index(to)]
+                        || !self.enters(w, cell, to)
+                    {
+                        continue;
+                    }
+                    if self.hole(w, to) {
+                        return depth;
+                    }
+                    seen[Self::index(to)] = true;
+                    queue[end] = to;
+                    end += 1;
                 }
             }
         }
-        best
+        u32::MAX
     }
 }
 
@@ -783,5 +871,108 @@ mod lava_delay_tests {
             seen[ticks.roll_four() as usize] += 1;
         }
         assert!(seen.iter().all(|&n| n > 800), "{seen:?}");
+    }
+}
+
+#[cfg(test)]
+mod slope_tests {
+    use super::*;
+    use ferrite_data::blocks;
+
+    struct World {
+        cells: [u32; 3 * 13 * 13],
+        known_shapes: bool,
+    }
+
+    impl FluidWorld for World {
+        fn block(&self, x: i32, y: i32, z: i32) -> u32 {
+            self.cells[((y + 1) * 169 + (z + 6) * 13 + x + 6) as usize]
+        }
+        fn set_block(&mut self, _: i32, _: i32, _: i32, _: u32) {}
+        fn ultrawarm(&self) -> bool {
+            false
+        }
+        fn static_collision_shape(&self, x: i32, y: i32, z: i32) -> Option<&'static [[f64; 6]]> {
+            let state = self.block(x, y, z) as u16;
+            (self.known_shapes).then(|| ferrite_data::block_props::collision_shape(state))
+        }
+    }
+
+    /// `FlowingFluid.getSlopeDistance` as it is written: every path, one after the other.
+    fn every_path(
+        w: &World,
+        pos: Position,
+        prev: Position,
+        kind: FluidKind,
+        depth: u32,
+        limit: u32,
+    ) -> u32 {
+        let mut best = u32::MAX;
+        for d in SIDES {
+            let n = offset(pos, d).unwrap();
+            if n == prev || !FluidTicks::default().can_explore(w, pos, n, kind, false) {
+                continue;
+            }
+            if hole(w, n, kind) {
+                return depth;
+            }
+            if depth < limit {
+                best = best.min(every_path(w, n, pos, kind, depth + 1, limit));
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn the_shortest_path_is_the_one_that_walking_every_path_finds() {
+        let slab = |kind| blocks::state_id("oak_slab", &[("type", kind), ("waterlogged", "false")]);
+        let states = [
+            blocks::default_state("air"),
+            blocks::default_state("stone"),
+            blocks::default_state("water"),
+            blocks::state_id("water", &[("level", "3")]),
+            blocks::state_id("lava", &[("level", "2")]),
+            blocks::default_state("oak_stairs"),
+            slab("top"),
+            slab("bottom"),
+        ]
+        .map(|state| u32::from(state.unwrap()));
+        let mut random = 1u64;
+        let mut roll = |bound: u64| {
+            random = random.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (random >> 33) % bound
+        };
+        let mut found = [0u32; 6];
+        for round in 0..400 {
+            let (holes, walls) = (roll(12), roll(60));
+            let mut pick = |chance: u64, usual: u32| {
+                if roll(100) < chance {
+                    states[roll(states.len() as u64) as usize]
+                } else {
+                    usual
+                }
+            };
+            let world = World {
+                cells: std::array::from_fn(|index| match index / 169 {
+                    0 => pick(holes, states[1]),
+                    _ => pick(walls, states[0]),
+                }),
+                known_shapes: round % 2 == 0,
+            };
+            for kind in [FluidKind::Water, FluidKind::Lava] {
+                let mut slopes = Slopes::new((0, 0, 0), kind);
+                for side in SIDES {
+                    if slopes.hole(&world, side) {
+                        continue;
+                    }
+                    for limit in [4, 2, 1] {
+                        let expected = every_path(&world, side, (0, 0, 0), kind, 1, limit);
+                        assert_eq!(slopes.distance(&world, side, limit), expected);
+                        found[expected.min(5) as usize] += 1;
+                    }
+                }
+            }
+        }
+        assert!(found[1..].iter().all(|&count| count > 20), "{found:?}");
     }
 }
