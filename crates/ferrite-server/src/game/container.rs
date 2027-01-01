@@ -25,7 +25,7 @@ use super::region::{Player, send};
 pub struct Containers {
     pub selected_tab: Option<String>,
     /// Vanilla `inventoryMenu`.
-    pub inventory: Menu,
+    pub inventory: OwnMenu,
     /// Vanilla `containerMenu` when it is not the inventory menu.
     pub open: Option<Menu>,
     /// Vanilla `containerCounter`, the id of the last opened container (1..=100).
@@ -166,10 +166,56 @@ pub(super) fn block_name(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Opti
         .map(|(name, _)| name)
 }
 
+/// The menu a player has without opening one. It knows whether anything had it to change since it
+/// was last found in step with the client, so an idle player costs one comparison a tick.
+#[derive(Debug)]
+pub struct OwnMenu {
+    menu: Menu,
+    /// The inventory revision it was found in step with; `None` once somebody may have changed it.
+    settled: Option<u64>,
+}
+
+impl Default for OwnMenu {
+    fn default() -> Self {
+        Self {
+            menu: Menu::inventory(),
+            settled: None,
+        }
+    }
+}
+
+impl std::ops::Deref for OwnMenu {
+    type Target = Menu;
+
+    fn deref(&self) -> &Menu {
+        &self.menu
+    }
+}
+
+impl std::ops::DerefMut for OwnMenu {
+    fn deref_mut(&mut self) -> &mut Menu {
+        self.settled = None;
+        &mut self.menu
+    }
+}
+
+impl OwnMenu {
+    /// [`Menu::inventory_in_sync`], asked again only after a change.
+    fn in_step(&mut self, inventory: &PlayerInventory) -> bool {
+        let revision = inventory.revision();
+        if self.settled == Some(revision) {
+            return true;
+        }
+        let same = self.menu.inventory_in_sync(inventory);
+        self.settled = same.then_some(revision);
+        same
+    }
+}
+
 impl Default for Containers {
     fn default() -> Self {
         Self {
-            inventory: Menu::inventory(),
+            inventory: OwnMenu::default(),
             selected_tab: None,
             open: None,
             counter: 0,
@@ -443,7 +489,7 @@ impl Player {
     /// Once per tick, like `ServerPlayer.tick`: `containerMenu.broadcastChanges()`, then the
     /// open menu closes if it is no longer valid.
     pub fn tick_containers(&mut self) {
-        if self.menus.open.is_none() && self.menus.inventory.inventory_in_sync(&self.inventory) {
+        if self.menus.open.is_none() && self.menus.inventory.in_step(&self.inventory) {
             return;
         }
         self.load_shared_contents();
