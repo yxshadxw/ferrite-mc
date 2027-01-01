@@ -1,0 +1,2 @@
+confirm combat run 1 2027-01-01T03:49:38Z idle 96% load 4.33 6.48 3.52
+confirm combat done 2027-01-01T03:55:55Z idle 96% load 8.07 7.58 5.03

@@ -1,0 +1,8 @@
+combat baseline run 1 2027-01-01T03:43:05Z idle 95% load 0.61 0.43 0.42
+combat candidate run 1 2027-01-01T03:43:43Z idle 96% load 5.85 1.81 0.88
+combat candidate run 2 2027-01-01T03:44:22Z idle 96% load 6.81 2.64 1.21
+combat baseline run 2 2027-01-01T03:45:01Z idle 97% load 6.59 3.16 1.45
+spread baseline run 1 2027-01-01T03:45:40Z idle 95% load 9.74 4.38 1.92
+spread candidate run 1 2027-01-01T03:46:19Z idle 95% load 11.08 5.46 2.39
+spread candidate run 2 2027-01-01T03:46:57Z idle 96% load 13.17 6.69 2.94
+spread baseline run 2 2027-01-01T03:47:36Z idle 95% load 11.84 7.22 3.27
