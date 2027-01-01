@@ -227,6 +227,7 @@ mod tests {
             schedulers: [(WorldId::Vanilla(Dimension::Overworld), scheduler)]
                 .into_iter()
                 .collect(),
+            sources: HashMap::new(),
             scheduler_factory: Arc::new(|_, _| {
                 Scheduler::new(
                     Regionizer::<Region>::new(0, 1),
@@ -293,6 +294,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            sources: HashMap::new(),
             scheduler_factory: Arc::new(move |_, _| make()),
             transient_entities: Some(Arc::default()),
             persistent_entities: false,
@@ -540,6 +542,7 @@ mod tests {
         let runtime = WorldId::Runtime(Uuid::from_u128(78));
         let worlds = Worlds {
             schedulers: [(runtime, scheduler)].into_iter().collect(),
+            sources: HashMap::new(),
             scheduler_factory: Arc::new(|_, _| unreachable!("no world is created here")),
             transient_entities: None,
             persistent_entities: false,
@@ -579,7 +582,7 @@ mod tests {
         loop {
             match received.blocking_recv().unwrap() {
                 Signal::FinishReleaseBatch { world, chunks, .. } => {
-                    worlds.remove_chunks(world, chunks);
+                    worlds.remove_chunks(world, &chunks);
                     break;
                 }
                 _ => continue,
@@ -728,6 +731,7 @@ mod tests {
         let world = WorldId::Vanilla(Dimension::Overworld);
         let worlds = Worlds {
             schedulers: [(world, make())].into_iter().collect(),
+            sources: HashMap::new(),
             scheduler_factory: Arc::new(move |_, _| make()),
             transient_entities: Some(Arc::default()),
             persistent_entities: true,
@@ -758,7 +762,9 @@ mod tests {
                 chunk, entities, ..
             } => entity_save::save(root, (chunk.0, chunk.1), &entities).unwrap(),
             Signal::FinishRelease { world, chunk, .. } => worlds.remove_chunk(world, chunk),
-            Signal::FinishReleaseBatch { world, chunks, .. } => worlds.remove_chunks(world, chunks),
+            Signal::FinishReleaseBatch { world, chunks, .. } => {
+                worlds.remove_chunks(world, &chunks)
+            }
             _ => {}
         }
     }
@@ -2378,6 +2384,8 @@ type TransientEntities =
 /// dimensions never share ownership.
 struct Worlds {
     schedulers: HashMap<WorldId, Scheduler<Region, GlobalRegion>>,
+    /// Each world's chunk source. A chunk the world's scheduler holds stays in its memory.
+    sources: HashMap<WorldId, Arc<anvil::AnvilChunkSource>>,
     scheduler_factory:
         Arc<dyn Fn(TickContext, bool) -> Scheduler<Region, GlobalRegion> + Send + Sync>,
     transient_entities: Option<TransientEntities>,
@@ -2404,9 +2412,11 @@ impl Worlds {
         &mut self,
         id: Uuid,
     ) -> Option<ferrite_region::Shutdown<Region, GlobalRegion>> {
-        self.schedulers
-            .remove(&WorldId::Runtime(id))
-            .map(Scheduler::shutdown)
+        let scheduler = self.schedulers.remove(&WorldId::Runtime(id))?;
+        if let Some(source) = self.sources.remove(&WorldId::Runtime(id)) {
+            source.release_all();
+        }
+        Some(scheduler.shutdown())
     }
     fn owner(&self, dimension: Dimension, chunk: ChunkPos) -> Option<ferrite_region::RegionId> {
         self.scheduler(dimension).owner(chunk)
@@ -2415,22 +2425,30 @@ impl Worlds {
         self.schedulers.get(&world)?.owner(chunk)
     }
     fn add_chunk_world(&self, world: WorldId, chunk: ChunkPos) {
+        self.hold_columns(world, &[chunk]);
         self.scheduler_world(world).add_chunk(chunk);
     }
     /// Chunk bookkeeping for a world that may already be unloaded is a no-op, never a panic.
-    fn add_chunks(&self, world: WorldId, chunks: impl IntoIterator<Item = ChunkPos>) {
+    fn add_chunks(&self, world: WorldId, chunks: &[ChunkPos]) {
         if let Some(scheduler) = self.schedulers.get(&world) {
-            scheduler.add_chunks(chunks);
+            self.hold_columns(world, chunks);
+            scheduler.add_chunks(chunks.iter().copied());
         }
     }
     fn remove_chunk(&self, world: WorldId, chunk: ChunkPos) {
+        self.remove_chunks(world, &[chunk]);
+    }
+    fn remove_chunks(&self, world: WorldId, chunks: &[ChunkPos]) {
         if let Some(scheduler) = self.schedulers.get(&world) {
-            scheduler.remove_chunk(chunk);
+            scheduler.remove_chunks(chunks.iter().copied());
+            if let Some(source) = self.sources.get(&world) {
+                source.release(chunks.iter().map(|chunk| (chunk.0, chunk.1)));
+            }
         }
     }
-    fn remove_chunks(&self, world: WorldId, chunks: impl IntoIterator<Item = ChunkPos>) {
-        if let Some(scheduler) = self.schedulers.get(&world) {
-            scheduler.remove_chunks(chunks);
+    fn hold_columns(&self, world: WorldId, chunks: &[ChunkPos]) {
+        if let Some(source) = self.sources.get(&world) {
+            source.hold(chunks.iter().map(|chunk| (chunk.0, chunk.1)));
         }
     }
     fn schedule_at_chunk(
@@ -2468,6 +2486,9 @@ impl Worlds {
     fn insert_runtime_scheduler(&mut self, id: Uuid, ctx: TickContext) -> bool {
         if ctx.world_id != WorldId::Runtime(id) || self.schedulers.contains_key(&ctx.world_id) {
             return false;
+        }
+        if let Some(source) = &ctx.source {
+            self.sources.insert(ctx.world_id, Arc::clone(source));
         }
         let scheduler = (self.scheduler_factory)(ctx, false);
         self.schedulers.insert(WorldId::Runtime(id), scheduler);
@@ -3122,6 +3143,14 @@ async fn run(
     }
     let mut worlds = Worlds {
         schedulers,
+        sources: Dimension::installed()
+            .map(|dimension| {
+                (
+                    WorldId::Vanilla(dimension),
+                    Arc::clone(dimensions.source(dimension)),
+                )
+            })
+            .collect(),
         scheduler_factory,
         transient_entities: Some(Arc::default()),
         persistent_entities: entity_world.is_some(),
@@ -3421,7 +3450,7 @@ async fn run(
                   Signal::SaveEntities{world,chunk,entities}=>{if let Some(dir)=world_storage_root(entity_world.as_deref(),world,&runtime_world_catalog) && let Err(error)=entity_save::save(&dir, (chunk.0, chunk.1), &entities){tracing::error!(%error, chunk=?chunk, "failed to save chunk entities");}},
                   Signal::SaveCachedEntities{world,chunk,entities}=>{if let Some(dir)=world_storage_root(entity_world.as_deref(),world,&runtime_world_catalog) {match entity_save::save(&dir,(chunk.0,chunk.1),&entities){Ok(())=>if let Some(cache)=&worlds.transient_entities{let mut cache=cache.lock().unwrap_or_else(|e| e.into_inner());if cache.get(&(world,chunk)).is_some_and(|cached| Arc::ptr_eq(cached,&entities)){cache.remove(&(world,chunk));}},Err(error)=>tracing::error!(%error,chunk=?chunk,"failed to save chunk entities")}}},
                   Signal::FinishRelease{world,chunk,flush}=>{worlds.remove_chunk(world,chunk);if flush&&let Some(source)=world_source(&dimensions,&runtime_world_catalog,world){tokio::spawn(async move {if let Err(error)=source.flush_chunk(chunk.0,chunk.1).await{tracing::error!(%error,"failed to save unloaded chunk");}});}},
-                  Signal::FinishReleaseBatch{world,chunks,flush}=>{worlds.remove_chunks(world,chunks.iter().copied());if flush&&let Some(source)=world_source(&dimensions,&runtime_world_catalog,world){for chunk in chunks{let source=source.clone();tokio::spawn(async move {if let Err(error)=source.flush_chunk(chunk.0,chunk.1).await{tracing::error!(%error,"failed to save unloaded chunk");}});}}},
+                  Signal::FinishReleaseBatch{world,chunks,flush}=>{worlds.remove_chunks(world,&chunks);if flush&&let Some(source)=world_source(&dimensions,&runtime_world_catalog,world){for chunk in chunks{let source=source.clone();tokio::spawn(async move {if let Err(error)=source.flush_chunk(chunk.0,chunk.1).await{tracing::error!(%error,"failed to save unloaded chunk");}});}}},
                   Signal::SyncHolds{world,chunks,expect_held,complete}=>sync_holds_with_regions(&worlds,&signal_tx,world,chunks,expect_held,complete),
                   Signal::FluidChange{dimension,x,y,z}=>{
                     for (dx,dy,dz) in [(0,0,0),(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)] {
@@ -7743,7 +7772,7 @@ fn add_holds(
         }
         return;
     }
-    worlds.add_chunks(world, chunks.iter().copied());
+    worlds.add_chunks(world, &chunks);
     let tasks = chunks.into_iter().map(|chunk| {
         let dir = entity_root.clone();
         let transient = worlds.transient_entities.clone();

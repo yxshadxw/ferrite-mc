@@ -110,6 +110,9 @@ use std::{
 const CACHE_SHARDS: usize = 32;
 const CACHE_LIMIT: usize = 4096;
 const SHARD_CACHE_LIMIT: usize = CACHE_LIMIT / CACHE_SHARDS;
+/// Room a shard keeps for chunks nothing uses, however many are in use: chunks on their way to a
+/// player are loaded before the player's view holds them.
+const SPARE_ENTRIES: usize = SHARD_CACHE_LIMIT / 2;
 /// Region files written concurrently by [`AnvilChunkSource::flush_all`].
 const FLUSH_PARALLELISM: usize = 8;
 /// Entries dropped by one eviction pass once a cache shard is full.
@@ -118,9 +121,13 @@ const PENDING_LIMIT: usize = 1200;
 /// Emit the cache hit rate to the debug log every this many lookups.
 const CACHE_LOG_INTERVAL: u64 = 4096;
 
+/// The shard of a chunk. Every 32 x 32 block of chunks fills all shards alike. The blocks' own
+/// coordinates are mixed in, so chunks a multiple of 32 apart do not all meet in one shard.
 #[inline]
 fn shard_index(x: i32, z: i32) -> usize {
-    (x.wrapping_mul(31) ^ z) as usize & (CACHE_SHARDS - 1)
+    let block = (x >> 5).wrapping_mul(0x9E37_79B1_u32 as i32)
+        ^ (z >> 5).wrapping_mul(0x85EB_CA77_u32 as i32);
+    (x.wrapping_mul(31) ^ z ^ ((block as u32) >> 27) as i32) as usize & (CACHE_SHARDS - 1)
 }
 
 /// Counters backing [`CacheStats`]. They are atomic so a lookup only bumps a
@@ -235,6 +242,9 @@ struct CacheShard {
     /// Counts every block or block-entity write to a chunk of this shard (see
     /// [`AnvilChunkSource::mutation_epoch`]).
     mutations: u64,
+    /// Chunks a region holds (a player's view, `/forceload`, a transfer under way), with the
+    /// number of holders. They are never evicted.
+    in_use: FxMap<(i32, i32), u32>,
 }
 impl CacheShard {
     fn new() -> Self {
@@ -243,7 +253,50 @@ impl CacheShard {
             dirty: FxMap::default(),
             pending_relight: FxSet::default(),
             mutations: 0,
+            in_use: FxMap::default(),
         }
+    }
+    /// How many entries the shard keeps. Chunks in use always fit.
+    fn limit(&self) -> usize {
+        SHARD_CACHE_LIMIT.max(self.in_use.len() + SPARE_ENTRIES)
+    }
+    /// Drops the least recently used entries that nothing holds once the shard is full, a batch
+    /// at a time so that the scan is not paid on every miss. Chunks still loading stay; the
+    /// number of those is limited by [`PENDING_LIMIT`]. With `saved_only`, a generated chunk that
+    /// is about to be saved stays too.
+    fn make_room(&mut self, saved_only: bool) {
+        let limit = self.limit();
+        if self.entries.len() < limit {
+            return;
+        }
+        let mut unused: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                Entry::Ready(Ok(column), used)
+                    if !(self.in_use.contains_key(key) || saved_only && column.generated) =>
+                {
+                    Some((used.load(Ordering::Relaxed), *key))
+                }
+                Entry::Ready(Err(_), used) => Some((used.load(Ordering::Relaxed), *key)),
+                _ => None,
+            })
+            .collect();
+        let batch = (self.entries.len() - limit + EVICT_BATCH).min(unused.len());
+        if batch == 0 {
+            return;
+        }
+        unused.select_nth_unstable(batch - 1);
+        for (_, key) in &unused[..batch] {
+            self.entries.remove(key);
+        }
+    }
+    /// Whether a world folder's chunk may become modified. Modified chunks stay in memory until
+    /// the next save, so their number is limited, but never for chunks in use.
+    fn may_modify(&self, key: (i32, i32), more: usize) -> bool {
+        self.dirty.contains_key(&key)
+            || self.in_use.contains_key(&key)
+            || self.dirty.len() + more < SHARD_CACHE_LIMIT + self.in_use.len()
     }
     /// Publishes a modified chunk. Its wire frame is encoded when a viewer asks for it: players who
     /// already have the chunk get block updates, so most edits never need one.
@@ -1442,7 +1495,65 @@ impl AnvilChunkSource {
             .and_then(|id| i32::try_from(id).ok())
             .unwrap_or(0)
     }
-    /// Marks a chunk as in use, so the cache drops others first, and says whether it can be read.
+    /// Keeps chunks in memory from the moment they are loaded until [`Self::release`] has been
+    /// called as often.
+    pub(super) fn hold(&self, chunks: impl IntoIterator<Item = (i32, i32)>) {
+        for (mut shard, keys) in self.shards_of(chunks) {
+            for key in keys {
+                *shard.in_use.entry(key).or_default() += 1;
+            }
+        }
+    }
+    /// Ends a [`Self::hold`]. A chunk nothing holds any more may leave memory once it is saved.
+    pub(super) fn release(&self, chunks: impl IntoIterator<Item = (i32, i32)>) {
+        let now = self.clock.load(Ordering::Relaxed);
+        for (mut shard, keys) in self.shards_of(chunks) {
+            for key in keys {
+                let std::collections::hash_map::Entry::Occupied(mut count) =
+                    shard.in_use.entry(key)
+                else {
+                    continue;
+                };
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                    if let Some(Entry::Ready(_, used)) = shard.entries.get(&key) {
+                        used.store(now, Ordering::Relaxed);
+                    }
+                }
+            }
+            shard.make_room(true);
+        }
+    }
+    /// Ends every hold, for a world whose scheduler has stopped.
+    pub(super) fn release_all(&self) {
+        for shard in &self.shards {
+            let mut shard = shard.write();
+            shard.in_use = FxMap::default();
+            shard.make_room(true);
+        }
+    }
+    /// The shards `chunks` belong to, each locked while its chunks are handled.
+    fn shards_of(
+        &self,
+        chunks: impl IntoIterator<Item = (i32, i32)>,
+    ) -> impl Iterator<
+        Item = (
+            parking_lot::RwLockWriteGuard<'_, CacheShard>,
+            Vec<(i32, i32)>,
+        ),
+    > {
+        let mut buckets: [Vec<(i32, i32)>; CACHE_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for (x, z) in chunks {
+            buckets[shard_index(x, z)].push((x, z));
+        }
+        buckets
+            .into_iter()
+            .enumerate()
+            .filter(|(_, keys)| !keys.is_empty())
+            .map(|(index, keys)| (self.shards[index].write(), keys))
+    }
+    /// Marks a chunk as recently used, and says whether it can be read.
     pub(super) fn touch(&self, x: i32, z: i32) -> Residency {
         let shard = self.shard(x, z).read();
         if shard.dirty.contains_key(&(x, z)) {
@@ -1825,7 +1936,7 @@ impl AnvilChunkSource {
             return Ok(result);
         }
         anyhow::ensure!(
-            self.path.is_none() || shard.dirty.len() < SHARD_CACHE_LIMIT,
+            self.path.is_none() || shard.may_modify(key, 0),
             "dirty chunk cache is full"
         );
         let mut chunk = orig_chunk;
@@ -1928,7 +2039,7 @@ impl AnvilChunkSource {
             return Ok(());
         }
         anyhow::ensure!(
-            self.path.is_none() || shard.dirty.len() < SHARD_CACHE_LIMIT,
+            self.path.is_none() || shard.may_modify(key, 0),
             "dirty chunk cache is full"
         );
         let (mut chunk, light) = {
@@ -1984,7 +2095,7 @@ impl AnvilChunkSource {
             return Ok(());
         }
         anyhow::ensure!(
-            self.path.is_none() || shard.dirty.len() < SHARD_CACHE_LIMIT,
+            self.path.is_none() || shard.may_modify(key, 0),
             "dirty chunk cache is full"
         );
         let (mut chunk, light) = {
@@ -2075,17 +2186,12 @@ impl AnvilChunkSource {
             for &key in edited.keys() {
                 let s_idx = shard_index(key.0, key.1);
                 let shard = guards[s_idx].as_deref().expect("shard locked above");
+                anyhow::ensure!(
+                    shard.may_modify(key, per_shard_new[s_idx]),
+                    "dirty chunk cache is full"
+                );
                 if !shard.dirty.contains_key(&key) {
                     per_shard_new[s_idx] += 1;
-                }
-            }
-            for s_idx in 0..CACHE_SHARDS {
-                if per_shard_new[s_idx] > 0 {
-                    let shard = guards[s_idx].as_deref().expect("shard locked above");
-                    anyhow::ensure!(
-                        shard.dirty.len() + per_shard_new[s_idx] <= SHARD_CACHE_LIMIT,
-                        "dirty chunk cache is full"
-                    );
                 }
             }
         }
@@ -2420,9 +2526,7 @@ impl AnvilChunkSource {
         let frame = encode_column_packet(x, z, &chunk, light, &encoder)?;
         let mut shard = self.shard(x, z).write();
         anyhow::ensure!(
-            self.path.is_none()
-                || shard.dirty.contains_key(&(x, z))
-                || shard.dirty.len() < SHARD_CACHE_LIMIT,
+            self.path.is_none() || shard.may_modify((x, z), 0),
             "dirty chunk cache is full"
         );
         let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2508,6 +2612,7 @@ impl AnvilChunkSource {
         let Some(version) = dirty_version else {
             if let Some(Entry::Ready(Ok(column), _)) = shard.entries.get_mut(&(x, z)) {
                 column.generated = false;
+                shard.make_room(true);
             }
             return;
         };
@@ -2526,6 +2631,7 @@ impl AnvilChunkSource {
                 (x, z),
                 Entry::Ready(Ok(Box::new(column)), AtomicU64::new(now)),
             );
+            shard.make_room(true);
         }
     }
     /// Saves every pending column. Columns are serialized and compressed across CPU cores in
@@ -3256,26 +3362,7 @@ impl AnvilChunkSource {
                                 accepted = accepted.min(ord as usize);
                                 continue;
                             }
-                            if shard.entries.len() >= SHARD_CACHE_LIMIT {
-                                let mut ready: Vec<_> = shard
-                                    .entries
-                                    .iter()
-                                    .filter_map(|(k, v)| match v {
-                                        Entry::Ready(_, used) => {
-                                            Some((used.load(Ordering::Relaxed), *k))
-                                        }
-                                        Entry::Pending { .. } => None,
-                                    })
-                                    .collect();
-                                if ready.is_empty() {
-                                    continue;
-                                }
-                                let batch = EVICT_BATCH.max(1).min(ready.len());
-                                ready.select_nth_unstable(batch - 1);
-                                for (_, k) in &ready[..batch] {
-                                    shard.entries.remove(k);
-                                }
-                            }
+                            shard.make_room(false);
                             shard.entries.insert(
                                 key,
                                 Entry::Pending {
@@ -3338,26 +3425,7 @@ impl AnvilChunkSource {
                             accepted = accepted.min(ord as usize);
                             break;
                         }
-                        if shard.entries.len() >= SHARD_CACHE_LIMIT {
-                            let mut ready: Vec<_> = shard
-                                .entries
-                                .iter()
-                                .filter_map(|(k, v)| match v {
-                                    Entry::Ready(_, used) => {
-                                        Some((used.load(Ordering::Relaxed), *k))
-                                    }
-                                    Entry::Pending { .. } => None,
-                                })
-                                .collect();
-                            if ready.is_empty() {
-                                continue;
-                            }
-                            let batch = EVICT_BATCH.max(1).min(ready.len());
-                            ready.select_nth_unstable(batch - 1);
-                            for (_, k) in &ready[..batch] {
-                                shard.entries.remove(k);
-                            }
-                        }
+                        shard.make_room(false);
                         shard.entries.insert(
                             key,
                             Entry::Pending {
@@ -3634,26 +3702,7 @@ impl AnvilChunkSource {
         if !replacing_pending && self.pending.load(Ordering::Relaxed) >= PENDING_LIMIT {
             return Lookup::Loading;
         }
-        if shard.entries.len() >= SHARD_CACHE_LIMIT {
-            // Drop the least recently used eighth in one pass, so the scan under the shard lock
-            // is paid once per `EVICT_BATCH` misses instead of on every miss.
-            let mut ready: Vec<_> = shard
-                .entries
-                .iter()
-                .filter_map(|(k, v)| match v {
-                    Entry::Ready(_, used) => Some((used.load(Ordering::Relaxed), *k)),
-                    Entry::Pending { .. } => None,
-                })
-                .collect();
-            if ready.is_empty() {
-                return Lookup::Loading;
-            }
-            let batch = EVICT_BATCH.max(1).min(ready.len());
-            ready.select_nth_unstable(batch - 1);
-            for (_, k) in &ready[..batch] {
-                shard.entries.remove(k);
-            }
-        }
+        shard.make_room(false);
         shard.entries.insert(
             key,
             Entry::Pending {
@@ -4402,6 +4451,134 @@ mod tests {
         ));
         assert!(!saved_without_sky(over, &light(vec![dark, lit])));
         assert!(!saved_without_sky(over, &light(vec![unknown])));
+    }
+
+    /// Whether each of `chunks` is in memory.
+    fn resident(source: &AnvilChunkSource, chunks: &[(i32, i32)]) -> usize {
+        chunks
+            .iter()
+            .filter(|&&(x, z)| source.chunk_resident(x, z))
+            .count()
+    }
+
+    /// Chunks somebody uses stay however many there are, also when all of them meet in one shard.
+    /// Chunks nobody uses leave, and so do used ones once they are released.
+    #[tokio::test]
+    async fn chunks_in_use_are_never_evicted_and_others_leave() {
+        let source = AnvilChunkSource::new_memory();
+        let held: Vec<_> = (0..60)
+            .flat_map(|x| (0..100).map(move |z| (x, z)))
+            .collect();
+        assert!(held.len() > CACHE_LIMIT);
+        // Two holders, as two players with the same view.
+        source.hold(held.iter().copied());
+        source.hold(held.iter().copied());
+        for &(x, z) in &held {
+            assert!(source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10)));
+        }
+        let passing: Vec<_> = (0..90)
+            .flat_map(|x| (0..100).map(move |z| (x - 1000, z)))
+            .collect();
+        for &(x, z) in &passing {
+            assert!(source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10)));
+        }
+        assert_eq!(resident(&source, &held), held.len());
+        assert!(resident(&source, &passing) <= CACHE_SHARDS * SPARE_ENTRIES);
+
+        source.release(held.iter().copied());
+        for &(x, z) in &passing {
+            assert!(source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10)));
+        }
+        assert_eq!(resident(&source, &held), held.len(), "still held once");
+
+        source.release(held.iter().copied());
+        assert!(source.shards.iter().all(|s| s.read().in_use.is_empty()));
+        assert!(
+            resident(&source, &held) + resident(&source, &passing) <= CACHE_LIMIT,
+            "released chunks leave at once, without a new load"
+        );
+        // A release nobody asked for changes nothing.
+        source.release([(0, 0)]);
+    }
+
+    /// A view full of chunks of one shard still gets new ones.
+    #[tokio::test]
+    async fn a_shard_full_of_chunks_in_use_takes_new_ones() {
+        let source = AnvilChunkSource::new_memory();
+        let one_shard: Vec<_> = (0..)
+            .map(|x| (x, 0))
+            .filter(|&(x, z)| shard_index(x, z) == 0)
+            .take(3 * SHARD_CACHE_LIMIT)
+            .collect();
+        source.hold(one_shard.iter().copied());
+        for &(x, z) in &one_shard {
+            assert!(source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10)));
+        }
+        assert_eq!(resident(&source, &one_shard), one_shard.len());
+    }
+
+    /// Shards fill alike, for one wide area and for squares far apart.
+    #[test]
+    fn chunks_spread_evenly_over_the_shards() {
+        let fullest = |chunks: &mut dyn Iterator<Item = (i32, i32)>| {
+            let mut counts = [0usize; CACHE_SHARDS];
+            let mut total = 0;
+            for (x, z) in chunks {
+                counts[shard_index(x, z)] += 1;
+                total += 1;
+            }
+            (*counts.iter().max().unwrap() * CACHE_SHARDS) as f64 / total as f64
+        };
+        let area = fullest(&mut (-64..64).flat_map(|x| (-64..64).map(move |z| (x, z))));
+        assert_eq!(area, 1.0);
+        for step in [16, 32, 64, 125, 128, 256, 512] {
+            let squares = fullest(&mut (0..64).flat_map(|i| {
+                let (x0, z0) = (256 + i % 8 * step, 256 + i / 8 * step);
+                (0..16).flat_map(move |x| (0..16).map(move |z| (x0 + x, z0 + z)))
+            }));
+            assert!(squares < 1.6, "{step} chunks apart: {squares}");
+        }
+    }
+
+    /// A world folder takes an edit in every chunk in use, however many wait for the next save.
+    #[tokio::test]
+    async fn every_chunk_in_use_can_be_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = RuntimeRegistry::load(ferrite_protocol::vanilla_generated_dir(Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        )))
+        .unwrap();
+        let source = AnvilChunkSource::with_dimension(
+            dir.path().to_path_buf(),
+            registry.into(),
+            None,
+            Dimension::Overworld,
+        );
+        let chunks: Vec<_> = (0..)
+            .map(|x| (x, 0))
+            .filter(|&(x, z)| shard_index(x, z) == 0)
+            .take(SHARD_CACHE_LIMIT + 20)
+            .collect();
+        source.hold(chunks.iter().copied());
+        for &(x, z) in &chunks {
+            assert!(source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10)));
+            source.set_block(x * 16, 100, z * 16, 1).unwrap();
+        }
+        source.release(chunks.iter().copied());
+        let kept = |source: &AnvilChunkSource| {
+            chunks
+                .iter()
+                .all(|&(x, z)| source.block(x * 16, 100, z * 16) == Some(1))
+        };
+        assert!(kept(&source), "unsaved changes stay in memory");
+        source.flush_all().await.unwrap();
+        for &(x, z) in &chunks {
+            assert!(source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10)));
+        }
+        assert!(source.shard(chunks[0].0, 0).read().entries.len() <= SHARD_CACHE_LIMIT);
+        let (x, z) = chunks[0];
+        assert!(source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10)));
+        assert_eq!(source.block(x * 16, 100, z * 16), Some(1));
     }
 
     /// What a caller that skipped the cache would build for a flat chunk.

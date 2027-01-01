@@ -116,8 +116,9 @@ fn restore(worlds: &mut Worlds, id: Uuid, ctx: TickContext, salvage: Salvage) ->
     for &(x, z) in entities.keys() {
         holds.entry(ChunkPos(x, z)).or_insert(1);
     }
+    let held: Vec<_> = holds.keys().copied().collect();
+    worlds.add_chunks(WorldId::Runtime(id), &held);
     let scheduler = worlds.scheduler_world(WorldId::Runtime(id));
-    scheduler.add_chunks(holds.keys().copied());
     let tasks = holds.into_iter().map(|(chunk, count)| {
         let records = entities.remove(&(chunk.0, chunk.1)).unwrap_or_default();
         let task: RegionTask<Region> = Box::new(move |region| {
@@ -266,6 +267,7 @@ mod tests {
             schedulers: [(WorldId::Vanilla(Dimension::Overworld), scheduler())]
                 .into_iter()
                 .collect(),
+            sources: HashMap::new(),
             scheduler_factory: Arc::new(|_, _| scheduler()),
             transient_entities: None,
             persistent_entities: false,
