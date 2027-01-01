@@ -2,6 +2,8 @@
 
     python3 tools/mechanics_oracle/oracle.py cases --ferrite <server> [--only pattern]
     python3 tools/mechanics_oracle/oracle.py random --ferrite <server> --seed 0 --count 10000
+    python3 tools/mechanics_oracle/oracle.py entities --ferrite <server>
+    python3 tools/mechanics_oracle/oracle.py scenes --ferrite <server> --seed 0 --count 400
 
 The same boxes run on several servers at once: the official one twice or more, and Ferrite. What
 differs between the official runs is chance; from the tick it starts, that kind of thing is left
@@ -50,9 +52,9 @@ def worker(kind, folder, program, shift, pipe):
 class Servers:
     """The official servers and Ferrite, each in a process of its own."""
 
-    def __init__(self, folder, official, ferrite, runs=2):
+    def __init__(self, folder, official, ferrite, runs=2, kind="official"):
         self.workers = []
-        programs = [("official", official, 0)] * runs
+        programs = [(kind, official, 0)] * runs
         if ferrite:
             programs += [("ferrite", ferrite, shift) for shift in range(4)]
         self.runs = runs
@@ -235,10 +237,11 @@ def show(case, traces, ticks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["cases", "random", "steps"])
+    parser.add_argument("what", choices=["cases", "random", "steps", "entities", "scenes"])
     parser.add_argument("--steps", metavar="FILE", help="structures as `random` prints them: `seed 1: 0: 2 0 2 R / 3: ...`")
     parser.add_argument("--official", default=str(ROOT / "vanilla/26.3/server.jar"))
     parser.add_argument("--ferrite", required=True)
+    parser.add_argument("--against", metavar="SERVER", help="an earlier build of Ferrite in place of the official server")
     parser.add_argument("--folder", default="/tmp/mechanics-oracle")
     parser.add_argument("--only", default="", help="a pattern for the names")
     parser.add_argument("--runs", type=int, default=2)
@@ -248,7 +251,11 @@ def main():
     parser.add_argument("--json")
     parser.add_argument("--show", type=int, metavar="TICKS", help="print the traces")
     options = parser.parse_args()
-    if options.what == "random":
+    if options.what in ("entities", "scenes"):
+        import entity_cases  # Before the servers start: it widens what is compared of an entity.
+        known = entity_cases.HAND if options.what == "entities" else entity_cases.scenes(options.seed, options.count)
+        chosen = [case for case in known if re.search(options.only, case["name"])]
+    elif options.what == "random":
         chosen = [case for case in chance.cases(options.seed, options.count)
                   if re.search(options.only, case["name"])]
     elif options.what == "steps":
@@ -256,7 +263,8 @@ def main():
                   if re.match(r"\S.*?: \d+: ", line) and re.search(options.only, line.partition(":")[0])]
     else:
         chosen = [case for case in CASES if re.search(options.only, case["name"])]
-    servers = Servers(options.folder, options.official, options.ferrite, options.runs)
+    servers = Servers(options.folder, options.against or options.official, options.ferrite, options.runs,
+                      "ferrite" if options.against else "official")
     try:
         started = time.time()
         same, differing = 0, []

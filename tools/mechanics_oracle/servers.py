@@ -30,7 +30,7 @@ def free_port():
 
 class Rcon:
     def __init__(self, port, password):
-        for _ in range(600):
+        for _ in range(1800):
             try:
                 self.socket = socket.create_connection(("127.0.0.1", port), 5)
                 break

@@ -25,6 +25,9 @@ KEYS = ("Pos", "Motion", "OnGround", "fuse", "Time", "Item", "BlockState", "Rota
 BOOKS = ("x", "y", "z", "id", "components", "keepPacked", "TransferCooldown", "OutputSignal")
 EMPTY = (None, "[]", "{}", "0", "0s", "0b", "[I;]", "1.0f", "200")
 
+# Kinds of entity whose rotation is chance, see `entity_cases.py`.
+TURNING = ()
+
 RESTING = ("-0.04d", "-0.08d", "-0.12d", "-0.16d")
 
 
@@ -218,6 +221,8 @@ class Arena:
                 if "BlockState" in kept:
                     # The properties of a state come in no order.
                     kept["BlockState"] = ", ".join(sorted(re.findall(r'(\w+: "[^"]*")', kept["BlockState"])))
+                if name.startswith(TURNING):
+                    kept.pop("Rotation", None)
                 if "Rotation" in kept:
                     kept["Rotation"] = [float(part.strip(" f")) for part in kept["Rotation"].strip("[]").split(",")]
                 found.setdefault(cell, []).append((name, kept))
