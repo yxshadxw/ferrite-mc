@@ -21,8 +21,11 @@ use tokio::sync::mpsc::UnboundedSender;
 
 type CachedChunkSlot = Option<((i32, i32), Arc<ferrite_world::Chunk>)>;
 
+/// A chunk and its framed updates.
+type FramedChunk = ((i32, i32), Arc<[u8]>);
+
 /// The framed updates of the chunks in `view`, in the order of `chunks`.
-fn join_view(chunks: &[((i32, i32), Arc<[u8]>)], view: u64) -> Arc<[u8]> {
+fn join_view(chunks: &[FramedChunk], view: u64) -> Arc<[u8]> {
     if view.is_power_of_two() {
         return Arc::clone(&chunks[view.trailing_zeros() as usize].1);
     }

@@ -37659,7 +37659,7 @@ mod tests {
                 .unwrap();
             for (id, lights) in [("fireball", true), ("wither_skull", false)] {
                 let mut nbt = ferrite_nbt::Compound::default();
-                let id = ferrite_nbt::Tag::String(format!("minecraft:{id}").into());
+                let id = ferrite_nbt::Tag::String(format!("minecraft:{id}"));
                 nbt.insert("id".into(), id);
                 let pos = ferrite_nbt::List::Double(vec![8.5, 67.0, 8.5]);
                 nbt.insert("Pos".into(), ferrite_nbt::Tag::List(pos));

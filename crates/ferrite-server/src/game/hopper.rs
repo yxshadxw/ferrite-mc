@@ -59,27 +59,29 @@ fn property_at<'a>(source: &AnvilChunkSource, [x, y, z]: [i32; 3], key: &str) ->
         .map(|(_, value)| *value)
 }
 
-/// Where a hopper in this state pushes, and whether it works: no redstone power locks it.
-fn hopper_in(state: u32) -> Option<([i32; 3], bool)> {
-    static STATES: std::sync::LazyLock<(u32, Vec<([i32; 3], bool)>)> =
-        std::sync::LazyLock::new(|| {
-            let mut first = 0;
-            let mut states = Vec::new();
-            for id in 0..blocks::STATE_COUNT as u16 {
-                let Some(("minecraft:hopper", props)) = blocks::state(id) else {
-                    continue;
-                };
-                if states.is_empty() {
-                    first = u32::from(id);
-                }
-                let value = |key| props.iter().find(|(name, _)| *name == key).map(|(_, v)| *v);
-                let offset = value("facing")
-                    .and_then(offset_of)
-                    .expect("a hopper faces a side");
-                states.push((offset, value("enabled") != Some("false")));
+/// Where a hopper pushes, and whether it works: no redstone power locks it.
+type Pushes = ([i32; 3], bool);
+
+/// What a hopper in this state does.
+fn hopper_in(state: u32) -> Option<Pushes> {
+    static STATES: std::sync::LazyLock<(u32, Vec<Pushes>)> = std::sync::LazyLock::new(|| {
+        let mut first = 0;
+        let mut states = Vec::new();
+        for id in 0..blocks::STATE_COUNT as u16 {
+            let Some(("minecraft:hopper", props)) = blocks::state(id) else {
+                continue;
+            };
+            if states.is_empty() {
+                first = u32::from(id);
             }
-            (first, states)
-        });
+            let value = |key| props.iter().find(|(name, _)| *name == key).map(|(_, v)| *v);
+            let offset = value("facing")
+                .and_then(offset_of)
+                .expect("a hopper faces a side");
+            states.push((offset, value("enabled") != Some("false")));
+        }
+        (first, states)
+    });
     let (first, states) = &*STATES;
     states.get(state.checked_sub(*first)? as usize).copied()
 }
@@ -1512,7 +1514,7 @@ mod tests {
             for pos in [here, there] {
                 let type_id = 1;
                 let mut data = Compound::new();
-                data.insert("id".into(), Tag::String(format!("minecraft:{name}").into()));
+                data.insert("id".into(), Tag::String(format!("minecraft:{name}")));
                 let list = ferrite_nbt::List::Compound(list.clone());
                 data.insert("Items".into(), Tag::List(list));
                 (source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
