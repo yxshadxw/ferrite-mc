@@ -34,7 +34,7 @@ pub fn mob_in(item: &str) -> Option<MobKind> {
 /// What the bucket keeps about the mob (`bucket_entity_data`).
 pub fn capture(data: &EntityData) -> Compound {
     let mut saved = Compound::new();
-    let Some(state) = data.mob else {
+    let Some(state) = &data.mob else {
         return saved;
     };
     if let Some(variant) = state.variant {

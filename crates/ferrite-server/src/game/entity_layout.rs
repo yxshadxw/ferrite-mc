@@ -858,7 +858,7 @@ fn attributes(data: &EntityData) -> Option<Tag> {
         c.insert("base".into(), Tag::Double(base));
         c
     };
-    let born = data.mob.filter(|mob| mob.kind.is_equine());
+    let born = data.mob.as_ref().filter(|mob| mob.kind.is_equine());
     let mut list = vec![entry(
         "movement_speed",
         born.filter(|mob| mob.speed > 0.0)
@@ -1436,7 +1436,7 @@ mod tests {
             "{ConversionTime:90,VillagerData:{type:\"minecraft:snow\",\
              profession:\"minecraft:mason\",level:3}}",
         );
-        assert_eq!(sick.data.mob.unwrap().special_timer, 90);
+        assert_eq!(sick.data.mob.as_ref().unwrap().special_timer, 90);
         let saved = entity_to_nbt(&sick).unwrap();
         assert_eq!(saved["ConversionTime"], Tag::Int(90));
         let Tag::Compound(trade) = &saved["VillagerData"] else {

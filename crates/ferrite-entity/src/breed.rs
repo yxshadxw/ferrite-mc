@@ -115,7 +115,7 @@ fn sync(store: &mut EntityStore, key: EntityKey) {
     let Some(data) = store.data_mut(key) else {
         return;
     };
-    let Some(mob) = data.mob else { return };
+    let Some(mob) = &data.mob else { return };
     data.metadata
         .set(BABY_INDEX, MetaValue::Boolean(mob.age < 0));
     let scale = if mob.age < 0 { BABY_SCALE } else { 1.0 };
@@ -334,7 +334,7 @@ pub fn approach(
         // without `finalizeSpawn`, so it keeps the default variant.
         state.sound_variant = crate::variant::offspring_sound_index(kind, rng);
     }
-    if let Some(state) = baby.data.mob {
+    if let Some(state) = &baby.data.mob {
         define_metadata(&mut baby.data.metadata, &state);
     }
     if kind == MobKind::Sheep {
@@ -343,7 +343,7 @@ pub fn approach(
         if let Some(state) = baby.data.mob.as_mut() {
             state.wool_color = color;
         }
-        if let Some(state) = baby.data.mob {
+        if let Some(state) = &baby.data.mob {
             crate::sheep::define_metadata(&mut baby.data.metadata, &state);
         }
     }
@@ -374,7 +374,7 @@ pub fn hatch_egg(store: &mut EntityStore, pos: Vec3, variant: Option<u8>, rng: &
             // sound variant rather than the random one `new_mob` rolled.
             state.sound_variant = None;
         }
-        if let Some(state) = chick.data.mob {
+        if let Some(state) = &chick.data.mob {
             define_metadata(&mut chick.data.metadata, &state);
         }
         crate::mob::sync_state_metadata(&mut chick.data);

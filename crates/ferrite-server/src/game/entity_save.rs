@@ -1884,11 +1884,11 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                 .unwrap_or(0)
                 .clamp(0, i32::from(u16::MAX)) as u16;
         }
-        data.mob = Some(mob);
+        data.mob = Some(Box::new(mob));
         if kind == MobKind::Bee {
             let flags = data
                 .mob
-                .as_ref()
+                .as_deref()
                 .map(ferrite_entity::bee::metadata_flags)
                 .unwrap_or(0);
             data.metadata.set(
@@ -1933,6 +1933,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
 
     if data
         .mob
+        .as_ref()
         .is_some_and(|mob| mob.kind == MobKind::ZombieVillager)
     {
         data.villager = Some(villager_from_nbt(c, data.uuid, pos).unwrap_or_else(|| {

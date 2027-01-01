@@ -192,7 +192,7 @@ async fn a_skeleton_horse_trap_springs_near_a_player() {
     let riders = (region.entities.keys().iter())
         .filter_map(|&key| {
             let data = region.entities.data(key)?;
-            let skeleton = data.mob?.kind == MobKind::Skeleton;
+            let skeleton = data.mob.as_ref()?.kind == MobKind::Skeleton;
             let helmet = data.equipment.get(ferrite_entity::EquipmentSlot::Head)?;
             assert_eq!(helmet.name(), Some("minecraft:iron_helmet"));
             crate::game::ride::vehicle_of(data.uuid).filter(|_| skeleton)

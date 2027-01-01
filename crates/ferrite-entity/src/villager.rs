@@ -1758,7 +1758,7 @@ pub fn tick_breeding(
         if let Some(state) = baby.data.mob.as_mut() {
             state.age = crate::breed::BABY_AGE;
         }
-        if let Some(state) = baby.data.mob {
+        if let Some(state) = &baby.data.mob {
             crate::breed::define_metadata(&mut baby.data.metadata, &state);
         }
         crate::mob::sync_state_metadata(&mut baby.data);

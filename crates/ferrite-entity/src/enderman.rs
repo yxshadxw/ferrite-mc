@@ -74,7 +74,7 @@ pub fn sync(store: &mut EntityStore, key: EntityKey) {
         if state.target.is_none() && state.stare_time == 0 {
             state.stared_at = false;
         }
-        let state = *state;
+        let state = &*state;
         data.metadata.set(
             CARRIED_BLOCK_INDEX,
             MetaValue::OptionalBlockState(state.carried),

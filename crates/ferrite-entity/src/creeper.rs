@@ -38,7 +38,7 @@ pub fn define_metadata(metadata: &mut Metadata) {
 /// the mob state.
 pub fn sync(store: &mut EntityStore, key: EntityKey) {
     if let Some(data) = store.data_mut(key)
-        && let Some(state) = data.mob
+        && let Some(state) = &data.mob
         && state.kind == MobKind::Creeper
     {
         data.metadata

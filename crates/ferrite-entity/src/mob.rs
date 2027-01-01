@@ -1776,7 +1776,7 @@ pub fn new_mob_with_difficulty(
         f64::from(props.height),
     );
     data.yaw = rng.next_f32() * 360.0;
-    data.mob = Some(MobState::new(kind));
+    data.mob = Some(Box::new(MobState::new(kind)));
     data.metadata.define_mob(kind);
     if kind == MobKind::Turtle
         && let Some(mob) = data.mob.as_mut()
@@ -2004,12 +2004,12 @@ pub fn new_mob_with_difficulty(
 
 /// Living state of an entity, if it is a mob.
 pub fn state(store: &EntityStore, key: EntityKey) -> Option<&MobState> {
-    store.data(key)?.mob.as_ref()
+    store.data(key)?.mob.as_deref()
 }
 
 /// Mutable living state of an entity, if it is a mob.
 pub fn state_mut(store: &mut EntityStore, key: EntityKey) -> Option<&mut MobState> {
-    store.data_mut(key)?.mob.as_mut()
+    store.data_mut(key)?.mob.as_deref_mut()
 }
 
 /// Sets one of the six equipment slots (`0..6`: main hand, off hand, feet, legs, chest, head)
@@ -2058,7 +2058,7 @@ pub fn sync_zombie_metadata(metadata: &mut crate::Metadata, state: &MobState) {
 pub fn sync_state_metadata(data: &mut EntityData) {
     use ferrite_protocol::packets::play::MetaValue;
     data.metadata.set_custom_name(data.custom_name.as_deref());
-    let Some(state) = data.mob else {
+    let Some(state) = &data.mob else {
         // Every projectile carries `ArrowState`, but only arrows and tridents have the flag byte:
         // on thrown items index 8 is the item stack, and a byte there disconnects the client.
         if let Some(arrow) = data.arrow
@@ -3396,7 +3396,7 @@ pub fn record_damage(store: &mut EntityStore, key: EntityKey, damage: LastDamage
 pub fn kind_of_uuid(store: &EntityStore, uuid: uuid::Uuid) -> Option<MobKind> {
     store.keys().iter().find_map(|&key| {
         let data = store.data(key)?;
-        (data.uuid == uuid).then_some(data.mob?.kind)
+        (data.uuid == uuid).then_some(data.mob.as_ref()?.kind)
     })
 }
 
@@ -3463,12 +3463,16 @@ pub fn knockback_with(
     // Combine base mob knockback resistance (`IronGolem`/`Warden`/`Shulker`/`Ravager`/
     // `Hoglin`/`Zoglin`), `SulfurCube` absorbed resistance, and worn Netherite armor (+0.1 each).
     let resistance = store.data(key).map_or(0.0, |data| {
-        let base = data.mob.map_or(0.0, |mob| {
+        let base = data.mob.as_ref().map_or(0.0, |mob| {
             mob.tuned
                 .knockback_resistance
                 .unwrap_or_else(|| mob.kind.knockback_resistance())
         });
-        let sulfur = if data.mob.is_some_and(|mob| mob.kind == MobKind::SulfurCube) {
+        let sulfur = if data
+            .mob
+            .as_ref()
+            .is_some_and(|mob| mob.kind == MobKind::SulfurCube)
+        {
             crate::sulfur::knockback_resistance(&data.absorbed)
         } else {
             0.0
@@ -3617,7 +3621,7 @@ pub fn tick_clock(store: &mut EntityStore, key: EntityKey) {
     }
     if burn {
         let fire_immune = store.data(key).is_some_and(|d| {
-            d.mob.is_some_and(|m| m.kind.is_fire_immune()) || d.effects.fire_resistance()
+            d.mob.as_ref().is_some_and(|m| m.kind.is_fire_immune()) || d.effects.fire_resistance()
         });
         if !fire_immune {
             if let Some(mob) = state_mut(store, key)
@@ -4633,7 +4637,10 @@ mod tests {
         );
 
         let converted = store.data(key).unwrap();
-        assert_eq!(converted.mob.unwrap().kind, MobKind::ZombifiedPiglin);
+        assert_eq!(
+            converted.mob.as_ref().unwrap().kind,
+            MobKind::ZombifiedPiglin
+        );
         assert!(converted.piglin_inventory.is_none());
         assert_eq!(converted.custom_name.as_deref(), Some("Barterer"));
         assert!(converted.effects.has(crate::effect::Effect::Nausea));

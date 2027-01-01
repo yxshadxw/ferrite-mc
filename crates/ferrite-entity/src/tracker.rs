@@ -1113,7 +1113,7 @@ fn build_pairing_packets(
             pkt_buf,
         ));
     }
-    let mob_equip_tag = data.mob.map_or(0u64, |state| {
+    let mob_equip_tag = data.mob.as_ref().map_or(0u64, |state| {
         let mut h = u64::from(state.armor)
             | (u64::from(state.saddled) << 16)
             | (u64::from(state.equipment[0]) << 17);
@@ -1130,7 +1130,7 @@ fn build_pairing_packets(
             for slot in crate::EquipmentSlot::ALL {
                 if let Some(stack) = data.equipment.get(slot) {
                     paired_equipment.push((slot.as_wire_slot(), stack.clone()));
-                } else if let Some(state) = data.mob {
+                } else if let Some(state) = &data.mob {
                     let idx = slot.as_index();
                     if idx < crate::mob::EQUIPMENT_SLOTS {
                         let item = state.equipment[idx];
@@ -1173,7 +1173,7 @@ fn build_pairing_packets(
     if let Some(pkt) = equip_pkt {
         packets.push(pkt);
     }
-    if let Some(state) = data.mob
+    if let Some(state) = &data.mob
         && let Some((_, holder)) = state.leash
     {
         packets.push(encode_arc(
@@ -2272,7 +2272,7 @@ fn track_slice_with<S: std::hash::BuildHasher>(
 /// The syncable default attributes of a living entity. An equine's rolled movement speed and
 /// jump strength replace the type's defaults, as `AbstractHorse.randomizeAttributes` does.
 pub fn default_attributes(data: &crate::store::EntityData) -> Vec<AttributeSnapshot> {
-    let Some(state) = data.mob else {
+    let Some(state) = &data.mob else {
         return Vec::new();
     };
     let tuned = state.tuned;

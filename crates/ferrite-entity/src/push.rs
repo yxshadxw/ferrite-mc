@@ -84,7 +84,7 @@ pub fn pushable(store: &EntityStore, key: EntityKey, riders: &impl Riders) -> bo
     if data.mob.is_none() {
         return is_boat_name(name) || is_minecart_name(name);
     }
-    data.mob.is_some_and(|mob| mob.health > 0.0)
+    data.mob.as_ref().is_some_and(|mob| mob.health > 0.0)
         && match name {
             "bat" | "armor_stand" => false,
             "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "llama"
@@ -417,7 +417,8 @@ impl<'a, B: BlockGetter> Among<'a, B> {
 /// `Entity.canBeCollidedWith`, besides boats: a living shulker.
 fn solid(store: &EntityStore, key: EntityKey) -> bool {
     name_of(store, key) == "shulker"
-        && (store.data(key)).is_some_and(|data| data.mob.is_some_and(|mob| mob.health > 0.0))
+        && (store.data(key))
+            .is_some_and(|data| data.mob.as_ref().is_some_and(|mob| mob.health > 0.0))
 }
 
 impl<B: BlockGetter> BlockGetter for Among<'_, B> {
@@ -498,7 +499,7 @@ pub fn mobs_push(
     for dense in 0..store.len() {
         let key = store.keys()[dense];
         let data = store.data_at(dense);
-        if !data.mob.is_some_and(|mob| mob.health > 0.0)
+        if !data.mob.as_ref().is_some_and(|mob| mob.health > 0.0)
             || store.flags_at(dense).has(Flags::REMOVED)
             || matches!(name_of(store, key), "bat" | "armor_stand")
         {

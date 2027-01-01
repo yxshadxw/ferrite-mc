@@ -97,8 +97,9 @@ pub struct EntityData {
     pub item: Option<ItemState>,
     /// Arrow state, for `minecraft:arrow`.
     pub arrow: Option<ArrowState>,
-    /// Living state, for the modelled mobs.
-    pub mob: Option<MobState>,
+    /// Living state, for the modelled mobs. Boxed because it is over three kilobytes, which every
+    /// item, arrow and orb would carry otherwise, here and in its command snapshot.
+    pub mob: Option<Box<MobState>>,
     /// Experience-orb state, for `minecraft:experience_orb`.
     pub orb: Option<OrbState>,
     /// Trade and profession state, for `minecraft:villager`.
@@ -254,7 +255,7 @@ impl EntityData {
             tracker: TrackerState::default(),
             item: self.item.clone(),
             arrow: self.arrow,
-            mob: self.mob,
+            mob: self.mob.clone(),
             orb: self.orb,
             villager: self.villager.clone(),
             bobber: self.bobber,
@@ -407,7 +408,11 @@ impl CategoryCounts {
         if data.kind == crate::fangs::fangs_type() {
             apply(&mut self.fangs);
         }
-        if data.mob.is_some_and(|m| m.kind == MobKind::EnderDragon) {
+        if data
+            .mob
+            .as_ref()
+            .is_some_and(|m| m.kind == MobKind::EnderDragon)
+        {
             apply(&mut self.dragons);
         }
     }

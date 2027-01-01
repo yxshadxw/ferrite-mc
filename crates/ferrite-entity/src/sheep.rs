@@ -188,7 +188,7 @@ pub(crate) fn write_metadata(metadata: &mut Metadata, state: &MobState) {
 /// Re-writes the wool byte after the colour or sheared state changed.
 pub fn sync(store: &mut EntityStore, key: EntityKey) {
     if let Some(data) = store.data_mut(key)
-        && let Some(state) = data.mob
+        && let Some(state) = &data.mob
         && state.kind == MobKind::Sheep
     {
         write_metadata(&mut data.metadata, &state);

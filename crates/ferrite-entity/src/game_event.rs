@@ -139,7 +139,10 @@ impl Source {
     }
 
     pub fn of(data: &EntityData) -> Self {
-        let muffled = data.mob.is_some_and(|mob| mob.kind == MobKind::Warden)
+        let muffled = data
+            .mob
+            .as_ref()
+            .is_some_and(|mob| mob.kind == MobKind::Warden)
             || data.item.is_some()
                 && crate::item::full_stack(data).name().is_some_and(|name| {
                     ferrite_data::tags::contains("item", "minecraft:dampens_vibrations", name)

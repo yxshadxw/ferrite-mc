@@ -727,7 +727,7 @@ fn raiders_alive(store: &EntityStore, spawned: &[Uuid]) -> bool {
         {
             return false;
         }
-        data.mob.is_some_and(|state| !state.is_dead())
+        data.mob.as_ref().is_some_and(|state| !state.is_dead())
     })
 }
 

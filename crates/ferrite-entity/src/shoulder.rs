@@ -91,15 +91,10 @@ impl ShoulderParrot {
     pub fn to_record(self, pos: Vec3, rng: &mut Rng) -> EntityRecord {
         let mut record = mob::new_mob(MobKind::Parrot, pos, rng);
         record.data.uuid = self.uuid;
-        let mut state = *record
-            .data
-            .mob
-            .as_ref()
-            .expect("a new parrot has mob state");
+        let state = (record.data.mob.as_mut()).expect("a new parrot has mob state");
         state.owner = self.owner;
         state.sitting = true;
-        record.data.mob = Some(state);
-        tame::define_metadata(&mut record.data.metadata, &state);
+        tame::define_metadata(&mut record.data.metadata, state);
         record
     }
 
