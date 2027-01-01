@@ -67,6 +67,10 @@ pub trait ChunkGenerator: Send + Sync {
     /// Generates the full column at chunk coordinates `(x, z)` for `dimension`.
     fn generate(&self, dimension: super::Dimension, x: i32, z: i32) -> anyhow::Result<Generated>;
 
+    /// Called now and then. A generator that has made nothing for a while gives back what it only
+    /// kept for the chunks it would make next.
+    fn release_idle(&self) {}
+
     /// The generator of a dimension a data pack adds, for the generators that can make one.
     fn for_custom(
         &self,

@@ -2539,6 +2539,9 @@ impl AnvilChunkSource {
     }
 
     pub async fn flush_all(self: &Arc<Self>) -> anyhow::Result<()> {
+        if let Some(terrain) = self.terrain.clone() {
+            drop(tokio::task::spawn_blocking(move || terrain.release_idle()));
+        }
         self.flush(false).await
     }
 

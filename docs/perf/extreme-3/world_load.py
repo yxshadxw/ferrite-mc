@@ -57,15 +57,16 @@ def copy_world(source, work, cold):
             path.read_bytes()
 
 
-def add_chunks(rcon, at, side=16):
-    """Generates `side` * `side` chunks that the world does not have."""
+def add_chunks(rcon, at, side=16, z0=None):
+    """Generates `side` * `side` chunks that the world does not have, from block (at, z0 or at)."""
     client = Rcon(rcon, PASSWORD)
     with client.socket:
-        last = at + side * 16 - 1
-        client.run(f"forceload add {at} {at} {last} {last}")
+        z0 = at if z0 is None else z0
+        size = side * 16 - 1
+        client.run(f"forceload add {at} {z0} {at + size} {z0 + size}")
         deadline = time.monotonic() + 120
-        for x in range(at, last, 16):
-            for z in range(at, last, 16):
+        for x in range(at, at + size, 16):
+            for z in range(z0, z0 + size, 16):
                 while "passed" not in client.run(f"execute if loaded {x} 100 {z}"):
                     if time.monotonic() > deadline:
                         raise RuntimeError("new chunks did not load")

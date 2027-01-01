@@ -33,6 +33,9 @@ use custom_dimension::CustomDimension;
 
 const WORLDGEN_CACHE_SHARDS: usize = 16;
 
+/// How long nobody has to ask for a new chunk before the edge of the generated area is dropped.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 16-way sharded `RwLock<FxMap<K, Arc<OnceLock<V>>>>` cache for concurrent worldgen workers.
 /// Replaces single global `std::sync::Mutex<HashMap<..>>` + whole-cache `clear()` cliffs.
 struct ShardedOnceCache<K, V> {
@@ -85,6 +88,14 @@ impl<K: Eq + Hash, V> ShardedOnceCache<K, V> {
         drop(guard);
         drop(removed);
     }
+
+    /// [`Self::remove`] for every entry.
+    fn clear(&self) {
+        for shard in &self.shards {
+            let all = std::mem::take(&mut *shard.write());
+            drop(all);
+        }
+    }
 }
 
 #[repr(align(64))]
@@ -125,6 +136,13 @@ impl<K: Eq + Hash, V> ShardedMap<K, V> {
             return None;
         }
         self.shards[idx].0.write().remove(key)
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            let all = std::mem::take(&mut *shard.0.write());
+            drop(all);
+        }
     }
 }
 
@@ -1692,6 +1710,8 @@ pub struct RustGenerator {
     missing_work: parking_lot::Mutex<Vec<Arc<MissingWork>>>,
     // The spawn search asks for just one chunk at a time, before any players join.
     preparing_spawn: AtomicBool,
+    /// When the last chunk was asked for, until [`ChunkGenerator::release_idle`] acted on it.
+    last_used: parking_lot::Mutex<Option<std::time::Instant>>,
     /// Terrain built for a neighbour's ore step, kept for the chunk's own `generate`.
     prebuilt: ShardedMap<(Dimension, i32, i32), Prebuilt>,
     /// Which chunks are generated, a bit each by 8×8 chunks (see `forget_finished`).
@@ -3698,6 +3718,7 @@ impl RustGenerator {
             claimed_decorations: ShardedMap::new(8192),
             missing_work: parking_lot::Mutex::new(Vec::new()),
             preparing_spawn: AtomicBool::new(false),
+            last_used: Default::default(),
             // Entries are tiny; room for the loaded area of a few hundred spread-out players.
             structure_boxes: ShardedMap::new(65536),
             prebuilt: ShardedMap::new(2048),
@@ -4125,6 +4146,18 @@ impl RustGenerator {
             work.unclaimed_terrain.store(false, Ordering::Relaxed);
         }
         false
+    }
+
+    /// Drops the terrain and the decorations along the edge of the generated area. Like what
+    /// [`Self::forget_finished`] drops, it is computed again when a chunk there needs it.
+    fn forget_edge(&self) {
+        self.recent_terrain.lock().clear();
+        self.floors.clear();
+        self.dim_terrain.clear();
+        self.prebuilt.clear();
+        self.decorations.clear();
+        self.claimed_terrain.clear();
+        self.claimed_decorations.clear();
     }
 
     /// Marks chunk `(x, z)` as generated and drops the terrain and the decorations that no chunk
@@ -5313,7 +5346,17 @@ impl ChunkGenerator for RustGenerator {
         self.custom_world(dimension)
     }
 
+    fn release_idle(&self) {
+        let mut last = self.last_used.lock();
+        if last.is_some_and(|at| at.elapsed() >= IDLE) {
+            *last = None;
+            drop(last);
+            self.forget_edge();
+        }
+    }
+
     fn generate(&self, dimension: Dimension, x: i32, z: i32) -> anyhow::Result<Generated> {
+        *self.last_used.lock() = Some(std::time::Instant::now());
         self.build_unclaimed_terrain(dimension, x, z);
         self.decorate_around(dimension, x, z);
         let _generate_timer = stage::enter(Stage::Generate);
@@ -5846,6 +5889,7 @@ mod tests {
     }
 
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// FNV-1a over the network encoding of every chunk of a seed-777 overworld grid, features
     /// included. Pins the decoration step (ore veins, trees, ...) bit for bit across
@@ -7627,6 +7671,63 @@ mod tests {
         }
         eprintln!("order-dependent blocks in {cx},{cz}: {differ}");
         assert_eq!(differ, 0, "chunk {cx},{cz} depends on generation order");
+    }
+
+    /// Dropping the edge of the generated area at any moment changes nothing in the chunks.
+    #[test]
+    fn chunks_do_not_depend_on_what_an_idle_generator_kept() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        if !base.exists() {
+            return;
+        }
+        let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
+        for dimension in [Dimension::Overworld, Dimension::Nether] {
+            let area: Vec<(i32, i32)> = (0..6).map(|i| (36 + i % 3, 21 + i / 3)).collect();
+            let packets = |forget: bool| {
+                let generator = RustGenerator::with_vanilla_data(777, Arc::clone(&registry), &base);
+                let next = AtomicUsize::new(0);
+                let made = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+                std::thread::scope(|scope| {
+                    for _ in 0..3 {
+                        scope.spawn(|| {
+                            while let Some(&(x, z)) = area.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                let Generated { chunk, light } =
+                                    generator.generate(dimension, x, z).unwrap();
+                                // The other workers are in the middle of theirs.
+                                if forget {
+                                    generator.forget_edge();
+                                }
+                                let bytes =
+                                    ferrite_world::encode_chunk_packet(x, z, &chunk, &light);
+                                made.lock().insert((x, z), bytes.unwrap());
+                            }
+                        });
+                    }
+                });
+                made.into_inner()
+            };
+            assert!(packets(false) == packets(true), "{dimension:?}");
+        }
+    }
+
+    #[test]
+    fn an_idle_generator_forgets_the_edge_once() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        if !base.exists() {
+            return;
+        }
+        let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
+        let generator = RustGenerator::with_vanilla_data(777, registry, &base);
+        generator.generate(Dimension::End, 0, 0).unwrap();
+        let kept = || generator.terrain_is_built(Dimension::End, 1, 1);
+        generator.release_idle();
+        assert!(kept(), "in use a moment ago");
+        let long_ago = std::time::Instant::now().checked_sub(IDLE);
+        *generator.last_used.lock() = Some(long_ago.expect("the machine has run for a while"));
+        generator.release_idle();
+        assert!(!kept());
+        assert!(generator.last_used.lock().is_none());
     }
 
     /// Regression: the village tree features raise the live column, but `OCEAN_FLOOR_WG` is frozen
