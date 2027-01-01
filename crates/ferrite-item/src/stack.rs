@@ -229,13 +229,24 @@ impl ItemStack {
     ///
     /// A missing `count` defaults to 1, as vanilla's item stack codec does.
     pub fn from_nbt(root: &Compound) -> Result<Self, Error> {
-        let id = match root.get("id") {
+        // Containers decode these many times a tick, and looking at the few keys there are is
+        // quicker than hashing three names.
+        let (mut id, mut count, mut components) = (None, None, None);
+        for (key, value) in root {
+            match key.as_str() {
+                "id" => id = Some(value),
+                "count" => count = Some(value),
+                "components" => components = Some(value),
+                _ => {}
+            }
+        }
+        let id = match id {
             Some(Tag::String(id)) => id,
             Some(_) => return Err(Error::InvalidId),
             None => return Err(Error::MissingId),
         };
         let item = item_id(id).ok_or_else(|| Error::UnknownItem(id.clone()))?;
-        let count = match root.get("count") {
+        let count = match count {
             Some(Tag::Int(count)) => *count,
             Some(_) => return Err(Error::InvalidCount),
             None => 1,
@@ -243,7 +254,7 @@ impl ItemStack {
         if !(0..=MAX_COUNT).contains(&count) {
             return Err(Error::CountOutOfRange(count));
         }
-        let components = match root.get("components") {
+        let components = match components {
             None => ComponentPatch::new(),
             Some(Tag::Compound(components)) => ComponentPatch::from_nbt(components)?,
             Some(_) => return Err(Error::InvalidComponents),
