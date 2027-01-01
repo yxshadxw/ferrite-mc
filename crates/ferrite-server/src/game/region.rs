@@ -27548,8 +27548,9 @@ impl Region {
                 );
                 let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
                 let eye = ferrite_math::Vec3::new(feet.x, feet.y + p.eye_height(), feet.z);
-                let impulse = super::explosion::impulse(source, center, power, feet, eye, bbox);
-                let damage = super::explosion::damage(source, center, power, feet, bbox);
+                let exposure = super::explosion::Exposure::new(source, center, bbox);
+                let impulse = super::explosion::impulse(&exposure, power, feet, eye);
+                let damage = super::explosion::damage(&exposure, power, feet);
                 (impulse.is_some() || damage > 0.0).then_some((p.uuid, impulse, damage))
             })
             .collect();
@@ -27615,7 +27616,8 @@ impl Region {
             let (Some(pos), Some(bbox)) = (self.entities.pos(key), self.entities.bbox(key)) else {
                 continue;
             };
-            let damage = super::explosion::damage(source, center, power, pos, bbox);
+            let exposure = super::explosion::Exposure::new(source, center, bbox);
+            let damage = super::explosion::damage(&exposure, power, pos);
             // `VehicleEntity.ignoreExplosion`: a creeper that may not grief leaves them alone.
             if damage > 0.0 && breaks {
                 self.hurt_vehicle(ctx, key, damage, false, true, self.exploding);
@@ -27670,8 +27672,7 @@ impl Region {
                 _ => 0.0,
             };
             let eye = ferrite_math::Vec3::new(pos.x, pos.y + eye, pos.z);
-            if let Some(impulse) = super::explosion::impulse(source, center, power, pos, eye, bbox)
-            {
+            if let Some(impulse) = super::explosion::impulse(&exposure, power, pos, eye) {
                 let vel = self.entities.vel(key).unwrap_or_default();
                 self.entities.set_vel(
                     key,

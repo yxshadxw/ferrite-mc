@@ -301,14 +301,34 @@ pub fn seen_percent(world: &impl BlockWorld, center: [f64; 3], bbox: AABB) -> f3
     visible as f32 / total as f32
 }
 
-/// Explosion damage falls with distance and the exposed fraction of the entity's bounds.
-pub fn damage(
-    world: &impl BlockWorld,
+/// How much of one entity a blast sees. The damage and the push both need it, so the rays are
+/// cast once, when the first of them asks (`Explosion.hurtEntities`).
+pub struct Exposure<'a, W> {
+    world: &'a W,
     center: [f64; 3],
-    power: f32,
-    feet: Vec3,
     bbox: AABB,
-) -> f32 {
+    seen: std::cell::OnceCell<f32>,
+}
+
+impl<'a, W: BlockWorld> Exposure<'a, W> {
+    pub fn new(world: &'a W, center: [f64; 3], bbox: AABB) -> Self {
+        Self {
+            world,
+            center,
+            bbox,
+            seen: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn percent(&self) -> f64 {
+        let seen = (self.seen).get_or_init(|| seen_percent(self.world, self.center, self.bbox));
+        f64::from(*seen)
+    }
+}
+
+/// Explosion damage falls with distance and the exposed fraction of the entity's bounds.
+pub fn damage(exposure: &Exposure<'_, impl BlockWorld>, power: f32, feet: Vec3) -> f32 {
+    let center = exposure.center;
     let radius = f64::from(power) * 2.0;
     if radius <= 0.0 {
         return 0.0;
@@ -317,7 +337,7 @@ pub fn damage(
     if distance > 1.0 {
         return 0.0;
     }
-    let impact = (1.0 - distance) * f64::from(seen_percent(world, center, bbox));
+    let impact = (1.0 - distance) * exposure.percent();
     (((impact * impact + impact) / 2.0 * 7.0 * radius) + 1.0) as f32
 }
 
@@ -336,13 +356,12 @@ pub(super) fn hurt_mob(
 /// distance to the entity's feet, along the line from the blast center to its `eye` (its feet for
 /// primed TNT). Returns the velocity delta to add to the entity.
 pub fn impulse(
-    world: &impl BlockWorld,
-    center: [f64; 3],
+    exposure: &Exposure<'_, impl BlockWorld>,
     power: f32,
     feet: Vec3,
     eye: Vec3,
-    bbox: AABB,
 ) -> Option<[f64; 3]> {
+    let center = exposure.center;
     if power < 1.0E-5 {
         return None;
     }
@@ -357,7 +376,7 @@ pub fn impulse(
     if length < f64::from(1.0E-5_f32) {
         return None;
     }
-    let strength = (1.0 - distance) * f64::from(seen_percent(world, center, bbox));
+    let strength = (1.0 - distance) * exposure.percent();
     Some([
         toward.x / length * strength,
         toward.y / length * strength,
@@ -373,6 +392,21 @@ pub(super) mod tests {
     use std::collections::HashMap;
 
     struct Grid(HashMap<[i32; 3], u16>);
+
+    fn damage(world: &Grid, center: [f64; 3], power: f32, feet: Vec3, bbox: AABB) -> f32 {
+        super::damage(&Exposure::new(world, center, bbox), power, feet)
+    }
+
+    fn impulse(
+        world: &Grid,
+        center: [f64; 3],
+        power: f32,
+        feet: Vec3,
+        eye: Vec3,
+        bbox: AABB,
+    ) -> Option<[f64; 3]> {
+        super::impulse(&Exposure::new(world, center, bbox), power, feet, eye)
+    }
 
     impl Grid {
         fn new() -> Self {
