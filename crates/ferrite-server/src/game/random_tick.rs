@@ -1952,6 +1952,21 @@ pub(super) enum TurtleEggEvent {
 
 const CHUNK_CACHE_SLOTS: usize = 2048;
 
+/// How many chunks [`RandomTicks::tick`] samples together.
+const PART: usize = 16;
+
+/// A chunk to sample, with a bit for each section that has something to tick.
+type Sampled = (ChunkPos, Option<Arc<Chunk>>, u32);
+
+/// The places of the bits that are set, from the lowest on.
+fn bits(mut mask: u32) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let bit = (mask != 0).then(|| mask.trailing_zeros() as usize)?;
+        mask &= mask - 1;
+        Some(bit)
+    })
+}
+
 #[inline]
 fn chunk_cache_index(chunk: ChunkPos) -> usize {
     let h = (chunk.0 as u32).wrapping_mul(0x9e37_79b1) ^ (chunk.1 as u32).wrapping_mul(0x85eb_ca77);
@@ -2048,128 +2063,166 @@ impl RandomTicks {
         let mut turtle_eggs = Vec::new();
         if speed > 0 {
             let SampleTables { actions, handlers } = sample_tables();
-            for chunk in held.keys() {
-                // Chunks outside the simulation distance are loaded but frozen.
-                if ticking.is_some_and(|ticking| !ticking.contains(chunk)) {
-                    continue;
-                }
-                // Vanilla runs precipitation before the section tick loop, once per random-tick
-                // speed iteration, and independently of whether the chunk has ticking sections.
-                for _ in 0..speed {
-                    if self.rng.next_int(48) == 0 {
-                        let index = self.rng.next_int(4096) as usize;
-                        world.starts(None);
-                        tick_precipitation(
-                            &mut world,
-                            chunk.0 * 16 + (index & 15) as i32,
-                            chunk.1 * 16 + ((index >> 8) & 15) as i32,
-                        );
-                    }
-                }
-                let slot_idx = chunk_cache_index(*chunk);
-                let cached = {
-                    let slot = &self.chunk_cache[slot_idx];
-                    if slot.0 == *chunk {
-                        slot.1.upgrade().map(|arc| (arc, slot.2, slot.3))
-                    } else {
-                        None
-                    }
-                };
-                let (chunk_arc, mut mask) = if let Some((arc, cached_mask, immutable)) = cached {
-                    let mask = if immutable {
-                        cached_mask
-                    } else {
-                        super::anvil::ticking_mask_of(&arc)
-                    };
-                    (arc, mask)
-                } else if let Some((arc, mask, immutable)) =
-                    source.ticking_chunk_arc_info(chunk.0, chunk.1)
-                {
-                    self.chunk_cache[slot_idx] = (*chunk, Arc::downgrade(&arc), mask, immutable);
-                    (arc, mask)
-                } else {
-                    self.chunk_cache[slot_idx] = (*chunk, Weak::new(), 0, false);
-                    continue;
-                };
-                if mask == 0 {
-                    continue;
-                }
-                let mut seen_gen = world.fluid.write_gen();
-                let min_y = chunk_arc.min_y();
-                let mut chunk_arc = Some(chunk_arc);
-                let base_x = chunk.0 * 16;
-                let base_z = chunk.1 * 16;
-                // Sample and dispatch immediately: handler RNG draws precede the next position draw.
-                while mask != 0 {
-                    let sec_idx = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let base_y = min_y + sec_idx as i32 * 16;
-                    let mut section = section_blocks(chunk_arc.as_ref(), sec_idx);
+            // Chunks outside the simulation distance are loaded but frozen.
+            let mut chunks = held
+                .keys()
+                .filter(|chunk| ticking.is_none_or(|ticking| ticking.contains(chunk)));
+            // The chunks lie far apart in memory and each sample reads another place of them. They
+            // are taken several at a time, and each step asks for what the next one reads.
+            let mut part: Vec<Sampled> = Vec::with_capacity(PART);
+            let mut indices: Vec<u16> = Vec::new();
+            loop {
+                part.clear();
+                indices.clear();
+                for chunk in chunks.by_ref().take(PART) {
+                    // Vanilla runs precipitation before the section tick loop, once per random-tick
+                    // speed iteration, and independently of whether the chunk has ticking sections.
                     for _ in 0..speed {
-                        // `next_int(4096)` is `(next_u64() & 4095) as i32`.
-                        let index = (self.rng.next_u64() as usize) & 4095;
-                        if chunk_arc.is_none() || world.fluid.write_gen() != seen_gen {
-                            chunk_arc = world.fluid.cached_chunk_arc(chunk.0, chunk.1);
-                            seen_gen = world.fluid.write_gen();
-                            section = section_blocks(chunk_arc.as_ref(), sec_idx);
+                        if self.rng.next_int(48) == 0 {
+                            let index = self.rng.next_int(4096) as usize;
+                            world.starts(None);
+                            tick_precipitation(
+                                &mut world,
+                                chunk.0 * 16 + (index & 15) as i32,
+                                chunk.1 * 16 + ((index >> 8) & 15) as i32,
+                            );
                         }
-                        let Some(blocks) = section else {
-                            continue;
-                        };
-                        // `index` is `next_int(4096)`, always inside the 16x16x16 section.
-                        let state = blocks.get_in_bounds(index);
-                        if state > u32::from(u16::MAX) {
-                            continue;
-                        }
-                        let id = state as u16;
-                        let Some(&action) = actions.get(usize::from(id)) else {
-                            continue;
-                        };
-                        if action == 0 {
-                            continue;
-                        }
-                        let pos = (
-                            base_x + (index & 15) as i32,
-                            base_y + ((index >> 8) & 15) as i32,
-                            base_z + ((index >> 4) & 15) as i32,
-                        );
-                        world.starts(Some((pos, state)));
-                        // A chunk that is held here would be copied whole by the first write.
-                        section = None;
-                        chunk_arc = None;
-                        if action & ACTION_EGG != 0 {
-                            // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
-                            use ferrite_entity::turtle::HatchStep;
-                            match ferrite_entity::turtle::hatch_tick(
-                                id,
-                                &mut self.rng,
-                                turtle_hatch_chance,
-                            ) {
-                                HatchStep::None => {}
-                                HatchStep::Cracked(next) => {
-                                    RandomWorld::set_block(&mut world, pos, u32::from(next));
-                                    turtle_eggs.push(TurtleEggEvent::Crack([pos.0, pos.1, pos.2]));
-                                }
-                                HatchStep::Hatched { eggs } => {
-                                    RandomWorld::set_block(&mut world, pos, 0);
-                                    turtle_eggs.push(TurtleEggEvent::Hatch {
-                                        at: [pos.0, pos.1, pos.2],
-                                        state: id,
-                                        eggs,
-                                    });
-                                }
-                            }
+                    }
+                    ferrite_math::ahead::fetch(
+                        self.chunk_cache[chunk_cache_index(*chunk)].1.as_ptr(),
+                    );
+                    part.push((*chunk, None, 0));
+                }
+                if part.is_empty() {
+                    break;
+                }
+                let gathered = world.fluid.write_gen();
+                for (chunk, arc, mask) in &mut part {
+                    let slot = &mut self.chunk_cache[chunk_cache_index(*chunk)];
+                    let cached = (slot.0 == *chunk).then(|| slot.1.upgrade()).flatten();
+                    if let Some(cached) = cached {
+                        *mask = if slot.3 {
+                            slot.2
                         } else {
-                            let handler_slot = usize::from(action & ACTION_HANDLER_MASK);
-                            if handler_slot != 0
-                                && let Some(handler) = handlers.get(handler_slot - 1)
-                            {
-                                handler(&mut world, pos, state, &mut self.rng);
+                            super::anvil::ticking_mask_of(&cached)
+                        };
+                        *arc = Some(cached);
+                    } else if let Some((loaded, ticks, immutable)) =
+                        source.ticking_chunk_arc_info(chunk.0, chunk.1)
+                    {
+                        *slot = (*chunk, Arc::downgrade(&loaded), ticks, immutable);
+                        *mask = ticks;
+                        *arc = Some(loaded);
+                    } else {
+                        *slot = (*chunk, Weak::new(), 0, false);
+                    }
+                    if let Some(chunk) = arc {
+                        for section in bits(*mask) {
+                            ferrite_math::ahead::fetch_bytes(
+                                chunk.sections().as_ptr().wrapping_add(section).cast(),
+                                size_of::<ferrite_world::ChunkSection>(),
+                            );
+                        }
+                    }
+                }
+                for (_, arc, mask) in &part {
+                    for section in bits(*mask) {
+                        let blocks = section_blocks(arc.as_ref(), section);
+                        for _ in 0..speed {
+                            // `next_int(4096)` is `(next_u64() & 4095) as i32`.
+                            let index = (self.rng.next_u64() & 4095) as u16;
+                            indices.push(index);
+                            if let Some(blocks) = blocks {
+                                let (word, palette) = blocks.places_of(usize::from(index));
+                                ferrite_math::ahead::fetch(word);
+                                ferrite_math::ahead::fetch(palette);
                             }
                         }
-                        // Vanilla `LavaFluid.randomTick`: lava ignites nearby flammable blocks.
-                        if action & ACTION_LAVA != 0 {
-                            lava_tick(&mut world, pos, &mut self.rng, fire);
+                    }
+                }
+                let mut indices = indices.iter();
+                for (chunk, arc, mask) in &mut part {
+                    let Some(chunk_arc) = arc.take() else {
+                        continue;
+                    };
+                    let mut mask = *mask;
+                    let mut seen_gen = gathered;
+                    let min_y = chunk_arc.min_y();
+                    let mut chunk_arc = Some(chunk_arc);
+                    let base_x = chunk.0 * 16;
+                    let base_z = chunk.1 * 16;
+                    // A handler may change what a later sample finds, so each is read when its turn comes.
+                    while mask != 0 {
+                        let sec_idx = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let base_y = min_y + sec_idx as i32 * 16;
+                        let mut section = section_blocks(chunk_arc.as_ref(), sec_idx);
+                        for &index in indices.by_ref().take(speed as usize) {
+                            let index = usize::from(index);
+                            if chunk_arc.is_none() || world.fluid.write_gen() != seen_gen {
+                                chunk_arc = world.fluid.cached_chunk_arc(chunk.0, chunk.1);
+                                seen_gen = world.fluid.write_gen();
+                                section = section_blocks(chunk_arc.as_ref(), sec_idx);
+                            }
+                            let Some(blocks) = section else {
+                                continue;
+                            };
+                            // `index` is `next_int(4096)`, always inside the 16x16x16 section.
+                            let state = blocks.get_in_bounds(index);
+                            if state > u32::from(u16::MAX) {
+                                continue;
+                            }
+                            let id = state as u16;
+                            let Some(&action) = actions.get(usize::from(id)) else {
+                                continue;
+                            };
+                            if action == 0 {
+                                continue;
+                            }
+                            let pos = (
+                                base_x + (index & 15) as i32,
+                                base_y + ((index >> 8) & 15) as i32,
+                                base_z + ((index >> 4) & 15) as i32,
+                            );
+                            world.starts(Some((pos, state)));
+                            // A chunk that is held here would be copied whole by the first write.
+                            section = None;
+                            chunk_arc = None;
+                            if action & ACTION_EGG != 0 {
+                                // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
+                                use ferrite_entity::turtle::HatchStep;
+                                match ferrite_entity::turtle::hatch_tick(
+                                    id,
+                                    &mut self.rng,
+                                    turtle_hatch_chance,
+                                ) {
+                                    HatchStep::None => {}
+                                    HatchStep::Cracked(next) => {
+                                        RandomWorld::set_block(&mut world, pos, u32::from(next));
+                                        turtle_eggs
+                                            .push(TurtleEggEvent::Crack([pos.0, pos.1, pos.2]));
+                                    }
+                                    HatchStep::Hatched { eggs } => {
+                                        RandomWorld::set_block(&mut world, pos, 0);
+                                        turtle_eggs.push(TurtleEggEvent::Hatch {
+                                            at: [pos.0, pos.1, pos.2],
+                                            state: id,
+                                            eggs,
+                                        });
+                                    }
+                                }
+                            } else {
+                                let handler_slot = usize::from(action & ACTION_HANDLER_MASK);
+                                if handler_slot != 0
+                                    && let Some(handler) = handlers.get(handler_slot - 1)
+                                {
+                                    handler(&mut world, pos, state, &mut self.rng);
+                                }
+                            }
+                            // Vanilla `LavaFluid.randomTick`: lava ignites nearby flammable blocks.
+                            if action & ACTION_LAVA != 0 {
+                                lava_tick(&mut world, pos, &mut self.rng, fire);
+                            }
                         }
                     }
                 }

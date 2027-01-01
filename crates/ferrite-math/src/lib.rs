@@ -8,6 +8,7 @@
 //! order.
 
 pub mod aabb;
+pub mod ahead;
 pub mod direction;
 pub mod floor;
 pub mod fx;
