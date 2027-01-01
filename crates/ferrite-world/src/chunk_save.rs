@@ -341,7 +341,7 @@ pub fn chunk_to_nbt_bytes(
     out: &mut Vec<u8>,
 ) -> Result<(), ChunkNbtError> {
     let start = out.len();
-    let source = chunk.source.as_ref();
+    let source = chunk.source.as_deref();
     let mut scratch = Scratch::default();
 
     // Root key order, with the exact IndexMap operations of the tree path.
@@ -867,7 +867,7 @@ mod tests {
             );
         }
         let min_sec = min_y.div_euclid(16);
-        chunk.source = random_source(rng, min_sec, sections as i32);
+        chunk.source = random_source(rng, min_sec, sections as i32).map(Arc::new);
         chunk
     }
 

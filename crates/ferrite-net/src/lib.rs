@@ -1853,7 +1853,7 @@ impl QueuedBody {
     fn raw_len(&self) -> usize {
         match self {
             Self::Raw(body) => body.len(),
-            Self::Shared(shared) => shared.raw.len(),
+            Self::Shared(shared) => shared.raw_len(),
             Self::Framed(bytes) => bytes.len(),
             Self::SharedFramed(bytes) => bytes.len(),
             Self::SharedFramedRange(_, start, end) => (*end - *start) as usize,
@@ -1867,7 +1867,7 @@ impl QueuedBody {
             {
                 shared.framed.len()
             }
-            Self::Shared(shared) => shared.raw.len() + 10,
+            Self::Shared(shared) => shared.raw_len() + 10,
             Self::Framed(bytes) => bytes.len(),
             Self::SharedFramed(bytes) => bytes.len(),
             Self::SharedFramedRange(_, start, end) => (*end - *start) as usize,
@@ -1928,7 +1928,7 @@ impl QueuedBody {
             {
                 out.extend_from_slice(&shared.framed);
             }
-            Self::Shared(shared) => encoder.encode(&shared.raw, out),
+            Self::Shared(shared) => encoder.encode(&shared.raw(), out),
             Self::Framed(bytes) => out.extend_from_slice(bytes),
             Self::SharedFramed(bytes) => out.extend_from_slice(bytes),
             Self::SharedFramedRange(bytes, start, end) => {

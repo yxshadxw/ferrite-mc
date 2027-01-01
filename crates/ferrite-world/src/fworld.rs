@@ -1,7 +1,7 @@
 //! Ferrite single-blob compressed world storage (`.fworld` / `FWRD` v4 format).
 //!
 //! Stores all chunks of a world/dimension and its spawn point in one integrity-checked binary
-//! blob loaded wholly into RAM on startup, eliminating per-chunk region file seeks and locks.
+//! blob. Saved chunks stay in that file and are read from it one at a time (see `record`).
 //!
 //! New files are written as v4; v3 and legacy v2 files remain readable.
 //!
@@ -15,6 +15,8 @@
 //! - `24..32`: `total_raw_len` (`u64`, pre-checked against limit before any allocation)
 //! - `32..`: `chunk_count` independent compressed chunk records:
 //!   `[x: i32, z: i32, raw_len: u32, stored_len: u32, xxh32: u32, payload: [u8; stored_len]]`
+//! - then, optional and ignored by older versions, an index: a copy of every record header and
+//!   `[records: u32, xxh32(file header, index): u32, end of the records: u64, b"FIDX"]`
 //!
 //! Storing per-chunk compressed records enables multi-core parallel encode/decode, clean-chunk
 //! zero-recompression incremental flushes, and cold compressed storage in RAM.
@@ -26,7 +28,9 @@ use std::path::Path;
 use xxhash_rust::xxh32::xxh32;
 
 mod journal;
+mod record;
 pub use journal::{SaveKind, fworld_journal_path};
+pub use record::{ColdRecord, Released};
 
 const MAGIC: &[u8; 4] = b"FWRD";
 const VERSION_V2: u16 = 2;
@@ -99,7 +103,7 @@ pub enum BlobError {
     ChecksumMismatch { expected: u32, actual: u32 },
 }
 
-/// Already-compressed single-chunk record kept cold in RAM for zero-recompression flushes.
+/// Already-compressed single-chunk record, ready to go into a [`FworldColdStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompressedChunkRecord {
     pub raw_len: u32,
@@ -129,34 +133,66 @@ impl CompressedChunkRecord {
         compression: BlobCompression,
         max_uncompressed_bytes: usize,
     ) -> Result<Vec<u8>, BlobError> {
-        let raw_len = self.raw_len as usize;
-        if raw_len > max_uncompressed_bytes {
-            return Err(BlobError::PayloadTooLarge {
-                max: max_uncompressed_bytes,
-            });
-        }
-        let raw = decompress_payload(compression, &self.stored, raw_len, max_uncompressed_bytes)?;
-        if raw.len() != raw_len {
-            return Err(BlobError::Truncated);
-        }
-        let actual_crc = xxh32(&raw, 0);
-        if actual_crc != self.checksum {
-            return Err(BlobError::ChecksumMismatch {
-                expected: self.checksum,
-                actual: actual_crc,
-            });
-        }
-        Ok(raw)
+        unpack(
+            compression,
+            &self.stored,
+            self.raw_len,
+            self.checksum,
+            max_uncompressed_bytes,
+        )
     }
 }
 
-/// Cold compressed in-memory `.fworld` representation: stores pre-compressed chunks to minimize
-/// resident RAM and skips re-compressing unchanged chunks during atomic disk flushes.
+/// Decompresses one record and checks it against its length and checksum.
+fn unpack(
+    compression: BlobCompression,
+    stored: &[u8],
+    raw_len: u32,
+    checksum: u32,
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, BlobError> {
+    let raw_len = raw_len as usize;
+    if raw_len > max_uncompressed_bytes {
+        return Err(BlobError::PayloadTooLarge {
+            max: max_uncompressed_bytes,
+        });
+    }
+    let raw = decompress_payload(compression, stored, raw_len, max_uncompressed_bytes)?;
+    if raw.len() != raw_len {
+        return Err(BlobError::Truncated);
+    }
+    let actual = xxh32(&raw, 0);
+    if actual != checksum {
+        return Err(BlobError::ChecksumMismatch {
+            expected: checksum,
+            actual,
+        });
+    }
+    Ok(raw)
+}
+
+fn record_header(
+    (x, z): (i32, i32),
+    raw_len: u32,
+    stored_len: u32,
+    checksum: u32,
+) -> [u8; RECORD_HEADER_LEN_V3] {
+    let mut header = [0u8; RECORD_HEADER_LEN_V3];
+    header[0..4].copy_from_slice(&x.to_be_bytes());
+    header[4..8].copy_from_slice(&z.to_be_bytes());
+    header[8..12].copy_from_slice(&raw_len.to_be_bytes());
+    header[12..16].copy_from_slice(&stored_len.to_be_bytes());
+    header[16..20].copy_from_slice(&checksum.to_be_bytes());
+    header
+}
+
+/// Cold compressed `.fworld` representation: saved chunks stay in the file, changed ones are kept
+/// compressed in RAM until they are saved, and unchanged chunks are never compressed again.
 #[derive(Debug, Default)]
 pub struct FworldColdStore {
     pub spawn: [i32; 3],
     pub compression: BlobCompression,
-    pub chunks: HashMap<(i32, i32), CompressedChunkRecord>,
+    pub chunks: HashMap<(i32, i32), ColdRecord>,
     save_state: std::sync::Mutex<journal::SaveState>,
 }
 
@@ -185,7 +221,7 @@ impl FworldColdStore {
     /// Installs a record prepared with this store's compression and marks it unsaved.
     /// Callers can serialize and compress outside the shared store's write lock.
     pub fn store_record(&mut self, key: (i32, i32), record: CompressedChunkRecord) {
-        self.chunks.insert(key, record);
+        self.chunks.insert(key, record.into());
         let state = self.save_state.get_mut().unwrap_or_else(|e| e.into_inner());
         state.unsaved.insert(key);
     }
@@ -247,6 +283,11 @@ impl FworldColdStore {
             .transpose()
     }
 
+    /// The stored chunk itself, to be read and decompressed without holding on to the store.
+    pub fn record(&self, x: i32, z: i32) -> Option<ColdRecord> {
+        self.chunks.get(&(x, z)).cloned()
+    }
+
     /// Reads the blob at `path` and the saves in its journal.
     pub fn read_file(
         path: impl AsRef<Path>,
@@ -255,8 +296,12 @@ impl FworldColdStore {
         let path = path.as_ref();
         // The journal first: a save that rewrites the blob removes it only afterwards, so
         // this order never pairs an old blob with a missing journal.
-        let journal = match std::fs::read(fworld_journal_path(path)) {
-            Ok(data) => Some(data),
+        let journal = match std::fs::File::open(fworld_journal_path(path)) {
+            Ok(mut file) => {
+                let mut data = Vec::new();
+                file.read_to_end(&mut data)?;
+                Some((file, data))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
@@ -315,6 +360,17 @@ impl FworldColdStore {
                     total_bytes[0..4].copy_from_slice(&hdr[24..28]);
                     total_bytes[4..8].copy_from_slice(&tail);
                     let declared_total = u64::from_be_bytes(total_bytes);
+                    if record::ON_DISK
+                        && version == VERSION_V4
+                        && declared_total <= MAX_FWORLD_FILE_UNCOMPRESSED_BYTES as u64
+                    {
+                        let mut header = [0u8; HEADER_LEN_V4];
+                        header[..HEADER_LEN_V3].copy_from_slice(&hdr);
+                        header[HEADER_LEN_V3..].copy_from_slice(&tail);
+                        if let Some(store) = Self::open_indexed(reader.get_ref(), &header)? {
+                            return Ok(store);
+                        }
+                    }
                     return Self::decode_v3_or_v4_cold_stream(
                         &hdr,
                         HEADER_LEN_V4,
@@ -362,7 +418,7 @@ impl FworldColdStore {
             });
             for res in results {
                 for (k, rec) in res? {
-                    store.chunks.insert(k, rec);
+                    store.chunks.insert(k, rec.into());
                 }
             }
         }
@@ -398,19 +454,21 @@ impl FworldColdStore {
         {
             return Err(BlobError::Truncated);
         }
-        let map_io = |err: std::io::Error| {
-            if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                BlobError::Truncated
-            } else {
-                BlobError::Io(err)
-            }
+        let source = if record::ON_DISK {
+            Some(record::Source::blob(reader.get_ref().try_clone()?)?)
+        } else {
+            None
         };
+        let mut offset = header_len as u64;
         let mut total_raw = 0usize;
         let mut total_stored = 0usize;
         let mut chunks = HashMap::with_capacity(count.min(65_536));
         for _ in 0..count {
             let mut rec_hdr = [0u8; RECORD_HEADER_LEN_V3];
-            reader.read_exact(&mut rec_hdr).map_err(map_io)?;
+            reader
+                .read_exact(&mut rec_hdr)
+                .map_err(record::eof_is_truncated)?;
+            offset += RECORD_HEADER_LEN_V3 as u64;
             let x = i32::from_be_bytes(rec_hdr[0..4].try_into().unwrap());
             let z = i32::from_be_bytes(rec_hdr[4..8].try_into().unwrap());
             let raw_len = u32::from_be_bytes(rec_hdr[8..12].try_into().unwrap());
@@ -442,16 +500,23 @@ impl FworldColdStore {
                 }
                 *rem -= need;
             }
-            let mut stored = vec![0u8; stored_len];
-            reader.read_exact(&mut stored).map_err(map_io)?;
-            chunks.insert(
-                (x, z),
-                CompressedChunkRecord {
+            let record = if let Some(source) = &source {
+                skip(&mut reader, stored_len)?;
+                ColdRecord::in_file(raw_len, checksum, source, offset, stored_len as u32)
+            } else {
+                let mut stored = vec![0u8; stored_len];
+                reader
+                    .read_exact(&mut stored)
+                    .map_err(record::eof_is_truncated)?;
+                let record = CompressedChunkRecord {
                     raw_len,
                     checksum,
                     stored,
-                },
-            );
+                };
+                record.into()
+            };
+            offset += stored_len as u64;
+            chunks.insert((x, z), record);
         }
         Ok(Self {
             spawn,
@@ -462,7 +527,7 @@ impl FworldColdStore {
     }
 
     pub fn encode_to_bytes(&self) -> Result<Vec<u8>, BlobError> {
-        let mut entries: Vec<(&(i32, i32), &CompressedChunkRecord)> = self.chunks.iter().collect();
+        let mut entries: Vec<(&(i32, i32), &ColdRecord)> = self.chunks.iter().collect();
         entries.sort_by_key(|&(&(x, z), _)| (z, x));
         let mut total_raw = 0usize;
         let mut payload_bytes = 0usize;
@@ -473,7 +538,7 @@ impl FworldColdStore {
                     .ok_or(BlobError::PayloadTooLarge {
                         max: MAX_FWORLD_UNCOMPRESSED_BYTES,
                     })?;
-            payload_bytes += RECORD_HEADER_LEN_V3 + rec.stored.len();
+            payload_bytes += RECORD_HEADER_LEN_V3 + rec.stored_len();
         }
         let use_v4 = total_raw > u32::MAX as usize;
         let hdr_len = if use_v4 { HEADER_LEN_V4 } else { HEADER_LEN_V3 };
@@ -498,12 +563,14 @@ impl FworldColdStore {
             );
         }
         for (&(x, z), rec) in entries {
-            out.extend_from_slice(&x.to_be_bytes());
-            out.extend_from_slice(&z.to_be_bytes());
-            out.extend_from_slice(&rec.raw_len.to_be_bytes());
-            out.extend_from_slice(&(rec.stored.len() as u32).to_be_bytes());
-            out.extend_from_slice(&rec.checksum.to_be_bytes());
-            out.extend_from_slice(&rec.stored);
+            let stored = rec.stored()?;
+            out.extend_from_slice(&record_header(
+                (x, z),
+                rec.raw_len,
+                stored.len() as u32,
+                rec.checksum,
+            ));
+            out.extend_from_slice(&stored);
         }
         Ok(out)
     }
@@ -515,7 +582,7 @@ impl FworldColdStore {
 
     /// Writes the legacy `FWRD` v3 header (`u32` total) while the payload fits 4 GiB.
     pub fn encode_into_writer_v3(&self, writer: &mut impl std::io::Write) -> Result<(), BlobError> {
-        let mut entries: Vec<(&(i32, i32), &CompressedChunkRecord)> = self.chunks.iter().collect();
+        let mut entries: Vec<(&(i32, i32), &ColdRecord)> = self.chunks.iter().collect();
         entries.sort_by_key(|&(&(x, z), _)| (z, x));
         let mut total_raw = 0usize;
         for (_, rec) in &entries {
@@ -541,14 +608,14 @@ impl FworldColdStore {
         );
         writer.write_all(&hdr)?;
         for (&(x, z), rec) in entries {
-            let mut rec_hdr = [0u8; RECORD_HEADER_LEN_V3];
-            rec_hdr[0..4].copy_from_slice(&x.to_be_bytes());
-            rec_hdr[4..8].copy_from_slice(&z.to_be_bytes());
-            rec_hdr[8..12].copy_from_slice(&rec.raw_len.to_be_bytes());
-            rec_hdr[12..16].copy_from_slice(&(rec.stored.len() as u32).to_be_bytes());
-            rec_hdr[16..20].copy_from_slice(&rec.checksum.to_be_bytes());
-            writer.write_all(&rec_hdr)?;
-            writer.write_all(&rec.stored)?;
+            let stored = rec.stored()?;
+            writer.write_all(&record_header(
+                (x, z),
+                rec.raw_len,
+                stored.len() as u32,
+                rec.checksum,
+            ))?;
+            writer.write_all(&stored)?;
         }
         Ok(())
     }
@@ -581,14 +648,16 @@ impl FworldColdStore {
         Ok(())
     }
 
-    /// Encodes this store in `FWRD` v4 format (`u64` total uncompressed size, no 4 GiB ceiling).
+    /// Encodes this store in `FWRD` v4 format (`u64` total uncompressed size, no 4 GiB ceiling)
+    /// with the index that lets it be opened without reading the chunks.
     pub fn encode_into_writer_v4(&self, writer: &mut impl std::io::Write) -> Result<(), BlobError> {
-        let mut entries: Vec<(&(i32, i32), &CompressedChunkRecord)> = self.chunks.iter().collect();
-        entries.sort_by_key(|&(&(x, z), _)| (z, x));
-        let mut total_raw = 0u64;
-        for (_, rec) in &entries {
-            total_raw = total_raw.saturating_add(u64::from(rec.raw_len));
-        }
+        self.encode_indexed(writer).map(drop)
+    }
+
+    fn header_v4(&self) -> [u8; HEADER_LEN_V4] {
+        let total_raw: u64 = (self.chunks.values())
+            .map(|record| u64::from(record.raw_len))
+            .sum();
         let mut hdr = [0u8; HEADER_LEN_V4];
         hdr[0..4].copy_from_slice(MAGIC);
         hdr[4..6].copy_from_slice(&VERSION_V4.to_be_bytes());
@@ -597,25 +666,14 @@ impl FworldColdStore {
         hdr[8..12].copy_from_slice(&self.spawn[0].to_be_bytes());
         hdr[12..16].copy_from_slice(&self.spawn[1].to_be_bytes());
         hdr[16..20].copy_from_slice(&self.spawn[2].to_be_bytes());
-        hdr[20..24].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+        hdr[20..24].copy_from_slice(&(self.chunks.len() as u32).to_be_bytes());
         hdr[24..32].copy_from_slice(&total_raw.to_be_bytes());
-        writer.write_all(&hdr)?;
-        for (&(x, z), rec) in entries {
-            let mut rec_hdr = [0u8; RECORD_HEADER_LEN_V3];
-            rec_hdr[0..4].copy_from_slice(&x.to_be_bytes());
-            rec_hdr[4..8].copy_from_slice(&z.to_be_bytes());
-            rec_hdr[8..12].copy_from_slice(&rec.raw_len.to_be_bytes());
-            rec_hdr[12..16].copy_from_slice(&(rec.stored.len() as u32).to_be_bytes());
-            rec_hdr[16..20].copy_from_slice(&rec.checksum.to_be_bytes());
-            writer.write_all(&rec_hdr)?;
-            writer.write_all(&rec.stored)?;
-        }
-        Ok(())
+        hdr
     }
 
     /// Encodes this store in `FWRD` v5 format (v4 stream + O(1) random-access Footer TOC).
     pub fn encode_into_writer_v5(&self, writer: &mut impl std::io::Write) -> Result<(), BlobError> {
-        let mut entries: Vec<(&(i32, i32), &CompressedChunkRecord)> = self.chunks.iter().collect();
+        let mut entries: Vec<(&(i32, i32), &ColdRecord)> = self.chunks.iter().collect();
         entries.sort_by_key(|&(&(x, z), _)| (z, x));
         let mut total_raw = 0u64;
         for (_, rec) in &entries {
@@ -636,23 +694,23 @@ impl FworldColdStore {
         let mut offset = HEADER_LEN_V4 as u64;
         let mut toc = Vec::with_capacity(entries.len() * TOC_ENTRY_LEN_V5 + FOOTER_TRAILER_LEN_V5);
         for (&(x, z), rec) in entries {
-            let mut rec_hdr = [0u8; RECORD_HEADER_LEN_V3];
-            rec_hdr[0..4].copy_from_slice(&x.to_be_bytes());
-            rec_hdr[4..8].copy_from_slice(&z.to_be_bytes());
-            rec_hdr[8..12].copy_from_slice(&rec.raw_len.to_be_bytes());
-            rec_hdr[12..16].copy_from_slice(&(rec.stored.len() as u32).to_be_bytes());
-            rec_hdr[16..20].copy_from_slice(&rec.checksum.to_be_bytes());
-            writer.write_all(&rec_hdr)?;
-            writer.write_all(&rec.stored)?;
+            let stored = rec.stored()?;
+            writer.write_all(&record_header(
+                (x, z),
+                rec.raw_len,
+                stored.len() as u32,
+                rec.checksum,
+            ))?;
+            writer.write_all(&stored)?;
 
             toc.extend_from_slice(&x.to_be_bytes());
             toc.extend_from_slice(&z.to_be_bytes());
             toc.extend_from_slice(&offset.to_be_bytes());
             toc.extend_from_slice(&rec.raw_len.to_be_bytes());
-            toc.extend_from_slice(&(rec.stored.len() as u32).to_be_bytes());
+            toc.extend_from_slice(&(stored.len() as u32).to_be_bytes());
             offset = offset
                 .saturating_add(RECORD_HEADER_LEN_V3 as u64)
-                .saturating_add(rec.stored.len() as u64);
+                .saturating_add(stored.len() as u64);
         }
         toc.extend_from_slice(&offset.to_be_bytes());
         toc.extend_from_slice(TOC_MAGIC_V5);
@@ -685,27 +743,21 @@ impl FworldColdStore {
         Ok(())
     }
 
-    /// Atomically writes `FWRD` v4 (`u64` total size) with `BufWriter` streaming + `sync_all()`.
+    /// Atomically writes `FWRD` v4 (`u64` total size) and makes the contents durable.
     pub fn write_file_atomic_v4(&self, path: impl AsRef<Path>) -> Result<(), BlobError> {
-        let path = path.as_ref();
+        self.replace_blob(path.as_ref()).map(drop)
+    }
+
+    fn replace_blob(&self, path: &Path) -> Result<Option<record::Saved>, BlobError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("fworld.tmp");
-        {
-            let file = std::fs::File::create(&tmp)?;
-            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-            self.encode_into_writer_v4(&mut writer)?;
-            writer.flush()?;
-            writer
-                .into_inner()
-                .map_err(|e| e.into_error())?
-                .sync_all()?;
-        }
+        let saved = self.write_indexed(&tmp)?;
         replace_file(&tmp, path)?;
-        Ok(())
+        Ok(saved)
     }
 
     /// Writes a timestamped `.fworld` snapshot into `backup_dir` and rotates old snapshots,
@@ -1014,6 +1066,23 @@ fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// Passes over `len` bytes without keeping them.
+fn skip(reader: &mut impl std::io::BufRead, mut len: usize) -> Result<(), BlobError> {
+    while len > 0 {
+        let ready = match reader.fill_buf() {
+            Ok(bytes) => bytes.len().min(len),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if ready == 0 {
+            return Err(BlobError::Truncated);
+        }
+        reader.consume(ready);
+        len -= ready;
+    }
+    Ok(())
 }
 
 struct HeaderV3 {
@@ -1530,7 +1599,7 @@ mod tests {
         let mut cold = FworldColdStore::new([0, 64, 0], BlobCompression::Lz4);
         cold.insert_raw(1, -2, &vec![0x5Au8; 4096]).unwrap();
         // Compressed size in RAM must be far smaller than uncompressed 4 KiB.
-        assert!(cold.chunks.get(&(1, -2)).unwrap().stored.len() < 256);
+        assert!(cold.chunks.get(&(1, -2)).unwrap().ram_len() < 256);
         cold.write_file_atomic(&path).unwrap();
 
         let reloaded = FworldColdStore::read_file(&path, BlobCompression::Lz4).unwrap();

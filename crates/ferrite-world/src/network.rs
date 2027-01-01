@@ -16,6 +16,18 @@ impl LightSection {
         static FULL: OnceLock<Arc<[u8; 2048]>> = OnceLock::new();
         Self::Data(Arc::clone(FULL.get_or_init(|| Arc::new([0xff; 2048]))))
     }
+
+    /// A stored light array. Most are wholly lit or wholly dark, and those share one allocation.
+    pub fn stored(bytes: &[u8; 2048]) -> Self {
+        static DARK: OnceLock<Arc<[u8; 2048]>> = OnceLock::new();
+        if *bytes == [0xff; 2048] {
+            Self::full_sky()
+        } else if *bytes == [0; 2048] {
+            Self::Data(Arc::clone(DARK.get_or_init(|| Arc::new([0; 2048]))))
+        } else {
+            Self::Data(Arc::new(*bytes))
+        }
+    }
 }
 #[derive(Debug, Clone, Default)]
 pub struct LightData {

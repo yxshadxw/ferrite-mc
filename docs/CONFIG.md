@@ -16,7 +16,7 @@ Ferrite는 실행 디렉터리의 `ferrite.toml`을 읽습니다. 파일이 없�
 | `compression-threshold` | 정수 (`i32`) | `256` | 이 크기(바이트) 이상인 패킷을 압축합니다. `-1`이면 유선 압축을 끄고, `0`이면 모든 패킷을 압축합니다. |
 | `world` | 경로 (`PathBuf`) | `"world"` | 월드 저장 경로(`storage = "anvil"`이면 디렉터리, `"fworld"`이면 `<world>.fworld` 블롭 파일). |
 | `generator` | 문자열 (`rust` 또는 `superflat`) | `"rust"` | 청크 생성기. `"rust"`는 `ferrite-worldgen` 기반 순수 Rust 병렬 월드젠(Overworld/Nether/End)을 사용하고, `"superflat"`은 평지 월드를 생성합니다. |
-| `storage` | 문자열 (`fworld`, `anvil`) | `"fworld"` | 월드 저장 백엔드. `"fworld"`(기본값)는 `xxh32` 무결성 검증 단일 압축 블롭(`.fworld`) 전체를 RAM에 적재해 고속 처리하고 원자적으로 저장하며, `"anvil"`은 표준 리전 파일(`mca`)을 사용합니다. |
+| `storage` | 문자열 (`fworld`, `anvil`) | `"fworld"` | 월드 저장 백엔드. `"fworld"`(기본값)는 `xxh32` 무결성 검증 단일 압축 블롭(`.fworld`)에 원자적으로 저장하며 저장된 청크는 필요할 때 파일에서 읽고(Windows에서는 압축된 채로 RAM에 둠), `"anvil"`은 표준 리전 파일(`mca`)을 사용합니다. |
 | `compression` | 문자열 (`auto`, `lz4`, `zlib`, `gzip`, `none`) | `"auto"` | 청크 압축 방식. `"auto"`는 Anvil에서 `zlib`, `.fworld`에서 `lz4`를 선택합니다. |
 | `threads` | 정수 (`usize`) | `0` (`auto`) | Tokio 런타임 및 `ferrite-region` 스케줄러 워커 스레드 수. `0` 또는 생략 시 시스템 병렬도(CPU 코어 수)를 사용합니다. |
 | `lighting-pool` | 불리언 (`bool`) | `false` | `ferrite-light`의 `LightPool`을 이용한 배치 병렬 라이팅 및 생성 청크 초기 라이트 계산을 활성화합니다. |

@@ -656,7 +656,8 @@ mod tests {
 
         // verify rejects corrupted payload
         let mut bytes = std::fs::read(&recompressed).unwrap();
-        let last = bytes.len() - 1;
+        // The last chunk ends where the index of the two chunks begins.
+        let last = bytes.len() - (2 * 20 + 20) - 1;
         bytes[last] ^= 0xFF;
         std::fs::write(&recompressed, &bytes).unwrap();
         assert!(

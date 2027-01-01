@@ -19,12 +19,14 @@
 use std::collections::HashSet;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use xxhash_rust::xxh32::{Xxh32, xxh32};
 
+use super::record::{self, ColdRecord, Saved, Source};
 use super::{
     BlobCompression, BlobError, CompressedChunkRecord, FworldColdStore,
-    MAX_FWORLD_UNCOMPRESSED_BYTES, RECORD_HEADER_LEN_V3,
+    MAX_FWORLD_UNCOMPRESSED_BYTES, RECORD_HEADER_LEN_V3, record_header, unpack,
 };
 
 const MAGIC: &[u8; 4] = b"FWJL";
@@ -97,6 +99,10 @@ pub(super) struct SaveState {
     base: Option<BaseId>,
     /// Bytes of the journal that hold good data; `0` means there is no journal.
     journal_len: u64,
+    /// The journal that is being appended to, as the records in it refer to it.
+    journal: Option<Arc<Source>>,
+    /// Saves whose chunks are still in RAM; see [`FworldColdStore::release_saved`].
+    pub(super) saved: Vec<Saved>,
 }
 
 /// What [`FworldColdStore::save`] did.
@@ -132,7 +138,7 @@ impl FworldColdStore {
             .collect();
         let body_len: usize = records
             .iter()
-            .map(|(_, record)| RECORD_HEADER_LEN_V3 + record.stored.len())
+            .map(|(_, record)| RECORD_HEADER_LEN_V3 + record.stored_len())
             .sum();
         let blob_len = std::fs::metadata(path)?.len();
         let grown = state.journal_len + (BATCH_HEADER_LEN + body_len) as u64;
@@ -142,13 +148,17 @@ impl FworldColdStore {
 
         let mut batch = Vec::with_capacity(BATCH_HEADER_LEN + body_len);
         batch.extend_from_slice(&[0; BATCH_HEADER_LEN]);
-        for ((x, z), record) in &records {
-            batch.extend_from_slice(&x.to_be_bytes());
-            batch.extend_from_slice(&z.to_be_bytes());
-            batch.extend_from_slice(&record.raw_len.to_be_bytes());
-            batch.extend_from_slice(&(record.stored.len() as u32).to_be_bytes());
-            batch.extend_from_slice(&record.checksum.to_be_bytes());
-            batch.extend_from_slice(&record.stored);
+        let mut places = Vec::with_capacity(records.len());
+        for (key, record) in &records {
+            let stored = record.stored()?;
+            batch.extend_from_slice(&record_header(
+                *key,
+                record.raw_len,
+                stored.len() as u32,
+                record.checksum,
+            ));
+            places.push((*key, batch.len() as u64));
+            batch.extend_from_slice(&stored);
         }
         let checksum = xxh32(&batch[BATCH_HEADER_LEN..], 0);
         batch[0..4].copy_from_slice(&(body_len as u32).to_be_bytes());
@@ -156,6 +166,7 @@ impl FworldColdStore {
 
         let journal = fworld_journal_path(path);
         let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -176,6 +187,19 @@ impl FworldColdStore {
         }
         state.journal_len += written;
         state.unsaved.clear();
+        if record::ON_DISK {
+            let first = state.journal_len - batch.len() as u64;
+            for (_, place) in &mut places {
+                *place += first;
+            }
+            // One open file for all of its records, unless somebody put another in its place.
+            let source = match &state.journal {
+                Some(source) if start != 0 && source.same_file(&file)? => Arc::clone(source),
+                _ => Source::journal(file),
+            };
+            state.journal = Some(Arc::clone(&source));
+            state.saved.push(Saved::new(source, places));
+        }
         Ok(SaveKind::Appended(written))
     }
 
@@ -195,7 +219,7 @@ impl FworldColdStore {
     }
 
     fn rewrite(&self, path: &Path, state: &mut SaveState) -> Result<SaveKind, BlobError> {
-        self.write_file_atomic(path)?;
+        let saved = self.replace_blob(path)?;
         // A rename has happened. Until both directory sync and journal cleanup
         // succeed, retry a full rewrite rather than append against a stale base.
         state.base = None;
@@ -206,17 +230,25 @@ impl FworldColdStore {
         }
         state.base = Some(BaseId::of(self));
         state.journal_len = 0;
+        state.journal = None;
         state.unsaved.clear();
+        // The new blob holds every chunk, so what earlier saves wrote no longer matters.
+        state.saved.clear();
+        state.saved.extend(saved);
         Ok(SaveKind::Rewritten)
     }
 
     /// Applies the journal read next to the blob this store was just loaded from.
-    pub(super) fn replay(&mut self, journal: Option<Vec<u8>>) -> Result<(), BlobError> {
+    pub(super) fn replay(
+        &mut self,
+        journal: Option<(std::fs::File, Vec<u8>)>,
+    ) -> Result<(), BlobError> {
         let base = BaseId::of(self);
         let mut good = 0usize;
+        let mut source = None;
         // A journal holds records of one compression, the one its header names.
         let mut continues = true;
-        if let Some(data) = journal
+        if let Some((file, data)) = journal
             && data.len() >= HEADER_LEN
         {
             let mut expected = base.header(self.compression);
@@ -226,9 +258,11 @@ impl FworldColdStore {
                 let compression = BlobCompression::from_u8(data[6])?;
                 continues = compression == self.compression;
                 good = HEADER_LEN;
+                source = (record::ON_DISK && continues).then(|| Source::journal(file));
                 while let Some(records) = next_batch(&data[good..]) {
+                    let at = (good + BATCH_HEADER_LEN) as u64;
                     good += BATCH_HEADER_LEN + records.len();
-                    self.apply(records, compression)?;
+                    self.apply(records, compression, source.as_ref().map(|file| (file, at)))?;
                 }
                 if good < data.len() {
                     tracing::warn!(
@@ -244,11 +278,20 @@ impl FworldColdStore {
         // Without a base the next save rewrites the blob, which ends the old journal.
         state.base = continues.then_some(base);
         state.journal_len = good as u64;
+        state.journal = source;
         state.unsaved.clear();
         Ok(())
     }
 
-    fn apply(&mut self, mut body: &[u8], compression: BlobCompression) -> Result<(), BlobError> {
+    /// `source` is the file `body` is in and where, if its records can stay there.
+    fn apply(
+        &mut self,
+        body: &[u8],
+        compression: BlobCompression,
+        source: Option<(&Arc<Source>, u64)>,
+    ) -> Result<(), BlobError> {
+        let end = body.len();
+        let mut body = body;
         while !body.is_empty() {
             let (header, rest) = body
                 .split_at_checked(RECORD_HEADER_LEN_V3)
@@ -258,15 +301,22 @@ impl FworldColdStore {
                 .split_at_checked(word(12) as usize)
                 .ok_or(BlobError::Truncated)?;
             let key = (word(0) as i32, word(4) as i32);
-            let record = CompressedChunkRecord {
-                raw_len: word(8),
-                checksum: word(16),
-                stored: stored.to_vec(),
-            };
-            if compression == self.compression {
+            let (raw_len, checksum) = (word(8), word(16));
+            if let Some((file, at)) = source {
+                let offset = at + (end - rest.len() - stored.len()) as u64;
+                let record =
+                    ColdRecord::in_file(raw_len, checksum, file, offset, stored.len() as u32);
                 self.chunks.insert(key, record);
+            } else if compression == self.compression {
+                let record = CompressedChunkRecord {
+                    raw_len,
+                    checksum,
+                    stored: stored.to_vec(),
+                };
+                self.chunks.insert(key, record.into());
             } else {
-                let raw = record.decompress(compression, MAX_FWORLD_UNCOMPRESSED_BYTES)?;
+                let limit = MAX_FWORLD_UNCOMPRESSED_BYTES;
+                let raw = unpack(compression, stored, raw_len, checksum, limit)?;
                 self.insert_raw(key.0, key.1, &raw)?;
             }
             body = rest;

@@ -409,7 +409,7 @@ pub fn chunk_from_nbt(
     }
     let min_sec = min_y.div_euclid(16);
     let max_sec = (min_y + height as i32).div_euclid(16);
-    chunk.source = strip_source_nbt(root, min_sec, max_sec);
+    chunk.source = strip_source_nbt(root, min_sec, max_sec).map(Arc::new);
     chunk.recompute_heightmaps(registry);
     Ok(chunk)
 }
@@ -723,10 +723,13 @@ fn decode_container_ref(
     )?)
 }
 
+/// The stored fields that a [`Chunk`] does not model. Light of the sections in `lit` is left out:
+/// the caller got it as [`LightData`], which a save writes in its place.
 fn strip_source_nbt_ref(
     root: ferrite_nbt::binary::CompoundRef<'_>,
     min_sec: i32,
     max_sec: i32,
+    lit: std::ops::Range<i32>,
 ) -> Option<Compound> {
     use ferrite_nbt::binary::TagRef;
 
@@ -743,26 +746,23 @@ fn strip_source_nbt_ref(
                         let TagRef::Compound(s) = item else {
                             continue;
                         };
-                        let in_range = matches!(
-                            section_y_ref(s.get("Y")),
-                            Some(y)
-                                if i32::from(y) >= min_sec && i32::from(y) < max_sec
-                        );
-                        if !in_range {
-                            if let Ok(owned) = s.to_owned() {
-                                kept.push(owned);
-                            }
-                            continue;
-                        }
+                        let y = section_y_ref(s.get("Y")).map(i32::from);
+                        let in_range = y.is_some_and(|y| y >= min_sec && y < max_sec);
+                        let has_light = y.is_some_and(|y| lit.contains(&y));
                         let mut stripped = Compound::new();
                         for (sk, sv) in s.iter() {
-                            if !matches!(sk.as_ref(), "block_states" | "biomes")
-                                && let Ok(owned_val) = sv.to_owned()
-                            {
+                            let modelled = match sk.as_ref() {
+                                "block_states" | "biomes" => in_range,
+                                "SkyLight" | "BlockLight" => {
+                                    has_light && matches!(sv, TagRef::ByteArray(_))
+                                }
+                                _ => false,
+                            };
+                            if !modelled && let Ok(owned_val) = sv.to_owned() {
                                 stripped.insert(sk.into_owned(), owned_val);
                             }
                         }
-                        if stripped.len() > 1 || !stripped.contains_key("Y") {
+                        if !in_range || stripped.len() > 1 || !stripped.contains_key("Y") {
                             kept.push(stripped);
                         }
                     }
@@ -895,7 +895,7 @@ fn decode_chunk_bytes(
                     if let Some(TagRef::ByteArray(light_bytes)) = tag {
                         match <&[u8; 2048]>::try_from(light_bytes) {
                             Ok(arr) => {
-                                target[light_idx as usize] = LightSection::Data(Arc::new(*arr));
+                                target[light_idx as usize] = LightSection::stored(arr);
                             }
                             Err(_) => {
                                 light_error.get_or_insert(if name == "SkyLight" {
@@ -985,7 +985,10 @@ fn decode_chunk_bytes(
     }
     let min_sec = min_y.div_euclid(16);
     let max_sec = (min_y + height as i32).div_euclid(16);
-    chunk.source = strip_source_nbt_ref(root, min_sec, max_sec);
+    let lit = light.as_ref().map_or(0..0, |light| {
+        min_sec - 1..min_sec - 1 + light.sky.len() as i32
+    });
+    chunk.source = strip_source_nbt_ref(root, min_sec, max_sec, lit).map(Arc::new);
     chunk.recompute_heightmaps(registry);
     if let Some(message) = light_error {
         return Err(ChunkNbtError::Invalid(message));
@@ -1123,7 +1126,7 @@ pub fn chunk_to_nbt(
     chunk: &Chunk,
     registry: &impl BlockStateRegistry,
 ) -> Result<Tag, ChunkNbtError> {
-    let mut root = chunk.source.clone().unwrap_or_default();
+    let mut root = chunk.source.as_deref().cloned().unwrap_or_default();
     root.insert("DataVersion".into(), Tag::Int(DATA_VERSION));
     let old_sections = match root.swap_remove("sections") {
         Some(Tag::List(List::Compound(v))) => v,
@@ -1561,14 +1564,71 @@ mod tests {
             assert_eq!(a.blocks().palette(), b.blocks().palette());
             assert_eq!(a.block_count(), b.block_count());
         }
-        assert_eq!(chunk.source, ref_chunk.source);
         assert_eq!(
             crate::encode_chunk_packet(0, 0, &chunk, &light).unwrap(),
             crate::encode_chunk_packet(0, 0, &ref_chunk, &ref_light).unwrap()
         );
         // The chunk-only entry point is unchanged.
         let plain = chunk_from_nbt_bytes(&bytes, 0, 48, &reg).unwrap();
-        assert_eq!(plain.source, chunk.source);
+        assert_eq!(plain.source, ref_chunk.source);
+    }
+
+    /// Light read into [`LightData`] is not kept a second time, and a save still writes the
+    /// stored fields and the current light.
+    #[test]
+    fn light_is_held_once_and_saved_from_the_light_data() {
+        fn save(chunk: &Chunk, light: &LightData, reg: &TinyReg) -> Tag {
+            let mut out = Vec::new();
+            crate::chunk_to_nbt_bytes(chunk, reg, (0, 0), light, -1, &mut out).unwrap();
+            ferrite_nbt::binary::read_named(&out).unwrap().1
+        }
+        let reg = TinyReg::new();
+        let mut bytes = lit_chunk_bytes(&reg, None);
+        let (_, mut tag) = ferrite_nbt::binary::read_named(&bytes).unwrap();
+        let Tag::Compound(root) = &mut tag else {
+            unreachable!()
+        };
+        root.insert("InhabitedTime".into(), Tag::Long(7));
+        let Some(Tag::List(List::Compound(sections))) = root.get_mut("sections") else {
+            panic!("sections")
+        };
+        sections[1].insert("extra".into(), Tag::Int(3));
+        bytes = ferrite_nbt::binary::write_named("", &tag).unwrap();
+
+        // Five light sections cover every stored section; three leave the one above out.
+        for count in [5, 3] {
+            let (chunk, mut light) =
+                chunk_and_light_from_nbt_bytes(&bytes, 0, 48, count, &reg).unwrap();
+            let plain = chunk_from_nbt_bytes(&bytes, 0, 48, &reg).unwrap();
+            let kept = format!("{:?}", chunk.source);
+            assert!(kept.contains("InhabitedTime") && kept.contains("extra"));
+            assert_eq!(kept.contains("SkyLight"), count == 3);
+            assert_eq!(save(&chunk, &light, &reg), save(&plain, &light, &reg));
+            // Light that changed since the load is what gets saved.
+            light.sky[1] = LightSection::Data(Arc::new([9; 2048]));
+            light.block[1] = LightSection::Empty;
+            assert_eq!(save(&chunk, &light, &reg), save(&plain, &light, &reg));
+        }
+    }
+
+    #[test]
+    fn uniform_stored_light_shares_one_allocation() {
+        for byte in [0x00, 0xff] {
+            let (LightSection::Data(a), LightSection::Data(b)) = (
+                LightSection::stored(&[byte; 2048]),
+                LightSection::stored(&[byte; 2048]),
+            ) else {
+                panic!("stored light stays data")
+            };
+            assert!(Arc::ptr_eq(&a, &b));
+            assert_eq!(*a, [byte; 2048]);
+        }
+        let mut mixed = [0xff; 2048];
+        mixed[2047] = 0xfe;
+        assert_eq!(
+            LightSection::stored(&mixed),
+            LightSection::Data(Arc::new(mixed))
+        );
     }
 
     #[test]
