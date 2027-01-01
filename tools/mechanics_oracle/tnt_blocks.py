@@ -17,10 +17,8 @@ from servers import ROOT, Server
 OWNER = "[I;0,0,0,7]"
 TNT = f"summon tnt 8.5 {{y}} 8.5 {{{{fuse:2,owner:{OWNER},Tags:[source]}}}}"
 CREEPER = "summon creeper 8.5 {y} 8.5 {{ignited:1b,Fuse:2s,NoAI:0b,Tags:[source]}}"
-# Ferrite has no `damage` for crystals, and the arrow is for it.
 CRYSTAL = ["summon end_crystal 8.5 {y} 8.5 {{ShowBottom:0b,Tags:[source]}}",
-           "damage @e[type=end_crystal,limit=1] 5 minecraft:player_attack by @e[tag=owner,limit=1]",
-           f"summon arrow 8.5 {{above}} 8.5 {{{{Owner:{OWNER},Motion:[0d,-1d,0d],Tags:[source]}}}}"]
+           "damage @e[type=end_crystal,limit=1] 5 minecraft:player_attack by @e[tag=owner,limit=1]"]
 BLASTS = {  # name: (commands, game rules)
     "tnt": ([TNT], {}),
     "creeper": ([CREEPER], {}),
