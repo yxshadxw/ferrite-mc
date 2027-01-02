@@ -30,12 +30,27 @@ const ZLIB_BOUND_SLACK: usize = 64;
 /// as soon as a smaller frame is decoded, so one oversized packet cannot pin memory.
 const RETAINED_SCRATCH_LEN: usize = 256 * 1024;
 
+/// Bodies shorter than this have to shrink by a quarter to be sent compressed.
+const SMALL_BODY: usize = 1024;
+
+/// Whether the compressed form of a body is the better one to send. Unpacking even a few hundred
+/// bytes means building decoding tables, which costs the reader more than a small saving gains:
+/// the join message, just over the usual threshold, goes to everyone for everyone who joins.
+fn worth_compressing(plain: usize, compressed: usize) -> bool {
+    if plain < SMALL_BODY {
+        compressed <= plain / 4 * 3
+    } else {
+        compressed <= plain
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct FrameEncoder {
     /// `None` = compression disabled, `Some(t)` = compress bodies of at least `t` bytes.
     threshold: Option<usize>,
-    /// When true, emit an uncompressed frame (`data_length = 0`) if zlib adds bytes instead of
-    /// shrinking the body. Saves egress bandwidth and client CPU on incompressible payloads.
+    /// When true, emit an uncompressed frame (`data_length = 0`) if zlib does not shrink the body
+    /// enough, see [`worth_compressing`]. Saves client CPU, and egress bandwidth on
+    /// incompressible payloads.
     skip_incompressible: bool,
     level: u32,
 }
@@ -92,7 +107,7 @@ impl FrameEncoder {
             let compressed = guard.compress(body);
             let data_len = VarInt(body.len() as i32);
             let compressed_frame_len = data_len.len() + compressed.len();
-            if self.skip_incompressible && compressed_frame_len > body.len() {
+            if self.skip_incompressible && !worth_compressing(body.len(), compressed_frame_len) {
                 let vi = VarInt(body.len() as i32 + 1);
                 let mut out = Vec::with_capacity(vi.len() + 1 + body.len());
                 vi.encode(&mut out);
@@ -149,7 +164,7 @@ impl FrameEncoder {
             let compressed = guard.compress(body);
             let data_len = VarInt(body.len() as i32);
             let compressed_frame_len = data_len.len() + compressed.len();
-            if self.skip_incompressible && compressed_frame_len > body.len() {
+            if self.skip_incompressible && !worth_compressing(body.len(), compressed_frame_len) {
                 let vi = VarInt(body.len() as i32 + 1);
                 out.reserve(vi.len() + 1 + body.len());
                 vi.encode(out);
@@ -777,6 +792,33 @@ mod tests {
         dec.set_compression(Some(0));
         dec.feed(&wire);
         assert_eq!(dec.next_frame().unwrap().unwrap(), body);
+    }
+
+    #[test]
+    fn small_bodies_are_compressed_only_for_a_real_saving() {
+        let marker = |body: &[u8], skip: bool| {
+            let enc = FrameEncoder::new_compressed(Some(256), 6, skip);
+            let wire = enc.encode_to_vec(body);
+            let mut appended = Vec::new();
+            enc.encode(body, &mut appended);
+            assert_eq!(wire, appended);
+            let mut dec = FrameDecoder::default();
+            dec.set_compression(Some(256));
+            dec.feed(&wire);
+            assert_eq!(dec.next_frame().unwrap().unwrap(), body);
+            let (_, mut frame) = split_frame(&wire);
+            VarInt::decode(&mut frame).unwrap().0
+        };
+        // A sixth of it repeats.
+        let mut slightly = incompressible(260);
+        slightly.extend_from_within(..50);
+        assert_eq!(marker(&slightly, true), 0);
+        assert_eq!(marker(&slightly, false), 310);
+        assert_eq!(marker(&[7; 310], true), 310);
+        // The same share of a long body is kilobytes.
+        let mut long = incompressible(26_000);
+        long.extend_from_within(..5_000);
+        assert_eq!(marker(&long, true), 31_000);
     }
 
     #[test]

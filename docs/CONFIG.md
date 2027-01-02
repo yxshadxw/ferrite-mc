@@ -37,7 +37,7 @@ Ferrite는 실행 디렉터리의 `ferrite.toml`을 읽습니다. 파일이 없�
 | 키 | 타입 | 기본값 | 설명 |
 |---|---|---|---|
 | `compression-level` | 정수 (`u32`) | `6` | zlib 압축 레벨 (`1..=12`, 높을수록 대역폭 절감·낮을수록 CPU 절감) |
-| `skip-incompressible` | 불리언 (`bool`) | `true` | 압축 후 프레임이 커지면 자동으로 무압축 마커(`data_length=0`)로 전송 |
+| `skip-incompressible` | 불리언 (`bool`) | `true` | 압축해도 줄지 않거나, 1KiB 미만인데 4분의 1도 줄지 않으면 무압축 마커(`data_length=0`)로 전송 |
 | `writer-offload-bytes` | 정수 (`usize`) | `4096` | 배치 크기가 이 값 이상일 때 압축·암호화를 블로킹 풀로 오프로드 |
 | `batch-linger-ms` | 정수 (`u64`) | `2` | 소형 패킷을 한 번의 TCP 쓰기로 모으는 최대 대기 시간(ms, `0..=100`) |
 | `send-queue-bytes` | 정수 (`usize`) | `2097152` | 연결당 최대 미압축 송신 큐 크기(바이트) |

@@ -69,7 +69,7 @@ whitelist = false
 [network]
 # zlib 압축 레벨 (1~12: 높을수록 트래픽 감소, 낮을수록 CPU 감소; 기본값 6).
 compression-level = 6
-# 압축 후 크기가 오히려 커지는 비압축성 페이로드는 무압축 마커(data_length=0)로 전송합니다.
+# 압축해도 줄지 않거나 1KiB 미만인데 4분의 1도 줄지 않는 패킷은 무압축 마커(data_length=0)로 전송합니다.
 skip-incompressible = true
 # 이 바이트 이상 배치에서 압축·암호화를 블로킹 워커로 오프로드합니다.
 writer-offload-bytes = 4096

@@ -817,14 +817,10 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
     fn mutate_many(&self, mutations: impl IntoIterator<Item = Mutation>) {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
-        let mut changed = false;
         for mutation in mutations {
             submit(&mut s, mutation);
-            changed = true;
         }
-        if changed {
-            self.shared.wake.notify_all();
-        }
+        hand_over(&s, &self.shared.wake);
     }
     /// Adds a holder for `chunk`. Applied immediately unless it involves a
     /// busy region, in which case it is applied at that region's next safe point.
@@ -847,7 +843,6 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
         route(&mut s, chunk, Box::new(task));
-        self.shared.wake.notify_one();
     }
     /// Schedules a task on `chunk`'s owning region to run immediately out-of-tick whenever
     /// the region is `Ready`, without waiting for the next 50 ms tick deadline.
@@ -858,8 +853,7 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
     ) {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
-        queue_immediate(&mut s, chunk, Box::new(task));
-        self.shared.wake.notify_one();
+        queue_immediate(&mut s, &self.shared.wake, chunk, Box::new(task));
     }
     /// A handle for running tasks on regions from code that cannot borrow the scheduler.
     pub fn handle(&self) -> Handle<D, G> {
@@ -871,13 +865,8 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
     pub fn schedule_at_chunks(&self, tasks: impl IntoIterator<Item = (ChunkPos, RegionTask<D>)>) {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
-        let mut changed = false;
         for (chunk, task) in tasks {
             route(&mut s, chunk, task);
-            changed = true;
-        }
-        if changed {
-            self.shared.wake.notify_one();
         }
     }
     pub fn schedule_global(&self, task: impl FnOnce(&mut G) + Send + 'static) {
@@ -885,7 +874,6 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
         assert!(!s.stopping, "scheduler is stopping");
         if s.global_lost.is_none() {
             s.global_tasks.push(Box::new(task));
-            self.shared.wake.notify_one();
         }
     }
     pub fn owner(&self, chunk: ChunkPos) -> Option<RegionId> {
@@ -1118,6 +1106,10 @@ fn submit<D: RegionData, G>(s: &mut State<D, G>, mutation: Mutation) {
             tick_offset(old.tick_count, destination.tick_count),
         );
         destination.tasks.append(&mut old.tasks);
+        if old.queued_immediate && !destination.queued_immediate {
+            destination.queued_immediate = true;
+            s.immediate_ready.push_back(id);
+        }
         destination.dead_sections.extend(old.dead_sections);
         destination.merge_targets.extend(old.merge_targets);
     }
@@ -1243,10 +1235,11 @@ fn worker<D: RegionData, G: Send + 'static>(
                 let mut immediate_work = None;
                 while let Some(id) = s.immediate_ready.pop_front() {
                     let topology_lost = s.topology_lost;
-                    if let Some(r) = s.topology.regions.get_mut(&id) {
+                    if let Some(r) = s.topology.regions.get_mut(&id)
+                        && r.state == RegionState::Ready
+                    {
                         r.queued_immediate = false;
                         if !topology_lost
-                            && r.state == RegionState::Ready
                             && r.data.is_some()
                             && !r.tasks.is_empty()
                             && r.next_tick > now
@@ -1262,6 +1255,7 @@ fn worker<D: RegionData, G: Send + 'static>(
                     }
                 }
                 if let Some(work) = immediate_work {
+                    hand_over(&s, &shared.wake);
                     break work;
                 }
                 let Some(&Reverse((deadline, generation, id))) = s.deadlines.peek() else {
@@ -1308,9 +1302,7 @@ fn worker<D: RegionData, G: Send + 'static>(
                     ..config
                 };
                 s.deadlines.pop();
-                if s.timer_leader.is_none() && !s.deadlines.is_empty() {
-                    shared.wake.notify_one();
-                }
+                hand_over(&s, &shared.wake);
                 break if let Some(id) = id {
                     let r = s.topology.regions.get_mut(&id).unwrap();
                     r.queued_immediate = false;
@@ -1375,17 +1367,9 @@ fn worker<D: RegionData, G: Send + 'static>(
                 let r = s.topology.regions.get_mut(&id).unwrap();
                 r.data = Some(data);
                 r.state = RegionState::Ready;
-                let Some(mut s) = reach_safe_point(s, &shared, id) else {
-                    continue;
-                };
-                if s.topology
-                    .regions
-                    .get(&id)
-                    .is_some_and(|r| r.state == RegionState::Ready && !r.tasks.is_empty())
-                {
-                    s.immediate_ready.push_back(id);
-                    shared.wake.notify_one();
-                }
+                // Nobody waits for the tick with what came in meanwhile.
+                r.queued_immediate = true;
+                reach_safe_point(s, &shared, id);
             }
             Work::Global(mut data, tasks) => {
                 let ran = catch_unwind(AssertUnwindSafe(|| {
@@ -1412,7 +1396,6 @@ fn worker<D: RegionData, G: Send + 'static>(
                 s.global_generation += 1;
                 let entry = Reverse((s.global_next, s.global_generation, None));
                 s.deadlines.push(entry);
-                shared.wake.notify_one();
             }
         }
     }
@@ -1470,13 +1453,13 @@ fn lose_region<D: RegionData, G>(
     let _ = catch_unwind(AssertUnwindSafe(|| drop((dropped, data))));
 }
 
-/// [`finish_region_safe_point`]; `None` when merging or splitting the data panicked. The regions
-/// involved are half changed then, so all of the scheduler's regions stop.
-fn reach_safe_point<'a, D: RegionData, G>(
-    mut s: MutexGuard<'a, State<D, G>>,
-    shared: &'a Shared<D, G>,
+/// [`finish_region_safe_point`]. If merging or splitting the data panics, the regions involved are
+/// half changed, so all of the scheduler's regions stop.
+fn reach_safe_point<D: RegionData, G>(
+    mut s: MutexGuard<'_, State<D, G>>,
+    shared: &Shared<D, G>,
     id: RegionId,
-) -> Option<MutexGuard<'a, State<D, G>>> {
+) {
     let involved: Vec<RegionId> = {
         let region = &s.topology.regions[&id];
         region.merge_from.iter().copied().chain([id]).collect()
@@ -1485,9 +1468,9 @@ fn reach_safe_point<'a, D: RegionData, G>(
     let sections = (involved.iter())
         .flat_map(|region| s.topology.regions[region].sections.iter().copied())
         .collect();
-    let safe_point = AssertUnwindSafe(|| finish_region_safe_point(&mut s, shared, id));
+    let safe_point = AssertUnwindSafe(|| finish_region_safe_point(&mut s, id));
     let Err(panic) = catch_unwind(safe_point) else {
-        return Some(s);
+        return;
     };
     s.topology_lost = true;
     let mut damaged = Vec::new();
@@ -1506,14 +1489,9 @@ fn reach_safe_point<'a, D: RegionData, G>(
     };
     report(shared, s, lost);
     let _ = catch_unwind(AssertUnwindSafe(|| drop(damaged)));
-    None
 }
 
-fn finish_region_safe_point<D: RegionData, G>(
-    s: &mut State<D, G>,
-    shared: &Shared<D, G>,
-    id: RegionId,
-) {
+fn finish_region_safe_point<D: RegionData, G>(s: &mut State<D, G>, id: RegionId) {
     // ThreadedRegion.markNotTicking merges transient sources at the safe point.
     let incoming = std::mem::take(&mut s.topology.regions.get_mut(&id).unwrap().merge_from);
     for source in incoming {
@@ -1540,6 +1518,7 @@ fn finish_region_safe_point<D: RegionData, G>(
             tick_offset(old.tick_count, destination.tick_count),
         );
         destination.tasks.append(&mut old.tasks);
+        destination.queued_immediate |= old.queued_immediate;
         destination.dead_sections.extend(old.dead_sections);
     }
     let dead = if s.topology.regions[&id].state == RegionState::Ready {
@@ -1593,12 +1572,28 @@ fn finish_region_safe_point<D: RegionData, G>(
             apply_topology(s, Mutation::Remove(ghost));
         }
     }
-    let Some(_) = s.topology.regions.get_mut(&id) else {
-        shared.wake.notify_all();
+    // The worker that called this looks for work next and finds all of this by itself.
+    let Some(region) = s.topology.regions.get_mut(&id) else {
         return;
     };
+    if region.state == RegionState::Ready && region.queued_immediate {
+        region.queued_immediate = !region.tasks.is_empty();
+        if region.queued_immediate {
+            s.immediate_ready.push_back(id);
+        }
+    }
     enqueue(s, id);
-    shared.wake.notify_one();
+}
+/// Wakes a worker if there is something to do or to wait for that no awake worker and no waiting
+/// one sees to: whoever changes the work from outside and whoever leaves the queue with a piece
+/// of it calls this. A waiting worker is the `timer_leader` or waits for this.
+fn hand_over<D: RegionData, G>(s: &State<D, G>, wake: &Condvar) {
+    let due = |Reverse((deadline, _, _)): &Deadline| {
+        s.timer_leader.is_none_or(|leader| *deadline < leader)
+    };
+    if !s.immediate_ready.is_empty() || s.deadlines.peek().is_some_and(due) {
+        wake.notify_one();
+    }
 }
 /// See [`Scheduler::handle`].
 pub struct Handle<D: RegionData, G: Send + 'static> {
@@ -1634,14 +1629,14 @@ impl<D: RegionData, G: Send + 'static> Handle<D, G> {
         if s.stopping || s.topology.owner(chunk).is_none() {
             return false;
         }
-        queue_immediate(&mut s, chunk, Box::new(task));
-        self.shared.wake.notify_one();
+        queue_immediate(&mut s, &self.shared.wake, chunk, Box::new(task));
         true
     }
 }
 
 fn queue_immediate<D: RegionData, G: Send + 'static>(
     s: &mut State<D, G>,
+    wake: &Condvar,
     chunk: ChunkPos,
     task: RegionTask<D>,
 ) {
@@ -1651,7 +1646,11 @@ fn queue_immediate<D: RegionData, G: Send + 'static>(
         && !r.queued_immediate
     {
         r.queued_immediate = true;
-        s.immediate_ready.push_back(id);
+        // The worker of a busy region finds the task when it is done with it.
+        if r.state == RegionState::Ready {
+            s.immediate_ready.push_back(id);
+            wake.notify_one();
+        }
     }
 }
 
