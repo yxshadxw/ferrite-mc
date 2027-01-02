@@ -389,6 +389,7 @@ pub fn tick_items(store: &mut EntityStore, blocks: &impl BlockGetter, rng: &mut 
     // Walk the dense columns directly: `tick_item` only edits entities in place (no insert or
     // remove), so the old key snapshot allocation and the per-entity hash lookups are not needed.
     let mut dense = 0;
+    let mut spilled = Vec::new();
     while dense < store.len() {
         let key = store.keys()[dense];
         let is_item = {
@@ -396,13 +397,22 @@ pub fn tick_items(store: &mut EntityStore, blocks: &impl BlockGetter, rng: &mut 
             data.kind == kind && data.item.is_some() && !store.flags_at(dense).has(Flags::REMOVED)
         };
         if is_item {
-            tick_item(store, key, blocks, rng);
+            tick_item(store, key, blocks, rng, &mut spilled);
         }
         dense += 1;
     }
+    for record in spilled {
+        store.insert(record);
+    }
 }
 
-fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter, rng: &mut Rng) {
+fn tick_item(
+    store: &mut EntityStore,
+    key: EntityKey,
+    blocks: &impl BlockGetter,
+    rng: &mut Rng,
+    spilled: &mut Vec<EntityRecord>,
+) {
     let data = store.data_mut(key).unwrap();
     if stack(data).count <= 0 {
         store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
@@ -432,7 +442,7 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     if data.burning > 0 {
         let burns = data.burning % 20 == 0 && lava_depth <= 0.0;
         data.burning -= 1;
-        if burns && hurt(store, key, 1) {
+        if burns && hurt(store, key, 1.0, rng, spilled) {
             return;
         }
     }
@@ -464,7 +474,7 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     if !resting {
         physics::move_entity(store, key, vel, blocks);
         let stayed = store.pos(key) == Some(old_pos);
-        if !(open && stayed) && touch(store, key, old_pos, blocks) {
+        if !(open && stayed) && touch(store, key, old_pos, blocks, rng, spilled) {
             return;
         }
         let pos = store.pos(key).unwrap();
@@ -485,7 +495,7 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     }
     // `applyEffectsFromBlocksForLastMovements`: the blocks act a second time.
     let stayed = store.pos(key) == Some(old_pos);
-    if !(open && stayed) && touch(store, key, old_pos, blocks) {
+    if !(open && stayed) && touch(store, key, old_pos, blocks, rng, spilled) {
         return;
     }
     let pos = store.pos(key).unwrap();
@@ -537,22 +547,83 @@ pub(crate) fn drag_on(friction: f64) -> f64 {
     f64::from(0.98_f32 * friction as f32)
 }
 
-/// `ItemEntity.hurtServer`. Returns whether the item is gone.
-fn hurt(store: &mut EntityStore, key: EntityKey, amount: i32) -> bool {
-    let Some(item) = store.data_mut(key).and_then(|data| data.item.as_mut()) else {
+/// `ItemEntity.hurtServer`. Returns whether the item is gone; what it held goes to `spilled`.
+fn hurt(
+    store: &mut EntityStore,
+    key: EntityKey,
+    amount: f32,
+    rng: &mut Rng,
+    spilled: &mut Vec<EntityRecord>,
+) -> bool {
+    let at = store.pos(key).unwrap_or_default();
+    let Some(data) = store.data_mut(key) else {
         return true;
     };
-    item.health -= amount;
+    let Some(item) = data.item.as_mut() else {
+        return true;
+    };
+    item.health = (item.health as f32 - amount) as i32;
     if item.health > 0 {
         return false;
     }
+    spill(data, at, rng, spilled);
     store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
     true
 }
 
+/// `BlockItem.onDestroyed` and `BundleItem.onDestroyed`: a shulker box or a bundle lets go of what
+/// is in it.
+fn spill(data: &EntityData, at: Vec3, rng: &mut Rng, spilled: &mut Vec<EntityRecord>) {
+    use ferrite_item::Component;
+    for (_, component) in data.item.iter().flat_map(|item| item.components.added()) {
+        let held = match component {
+            Component::Container(items) => items,
+            Component::BundleContents(contents) => &contents.items,
+            _ => continue,
+        };
+        for stack in held.iter().filter(|stack| !stack.is_empty()) {
+            let vel = Vec3::new(rng.next_f64() * 0.2 - 0.1, 0.2, rng.next_f64() * 0.2 - 0.1);
+            spilled.push(new_item_stack(at, vel, stack, rng));
+        }
+    }
+}
+
+/// What a blast does to an item, unless it is a nether star or the like (`damage_resistant`).
+pub fn blast(store: &mut EntityStore, key: EntityKey, damage: f32, rng: &mut Rng) {
+    use ferrite_item::{Component, HolderSet};
+    let Some(stack) = store.data(key).map(full_stack) else {
+        return;
+    };
+    let resists = match stack.effective_component(ferrite_item::component_ids::DAMAGE_RESISTANT) {
+        Some(Component::DamageResistant(HolderSet::Tag(tag))) => {
+            let tag = tag.strip_prefix('#').unwrap_or(&tag);
+            ferrite_data::tags::contains("damage_type", tag, "minecraft:explosion")
+        }
+        Some(Component::DamageResistant(HolderSet::Ids(ids))) => {
+            ids.iter().any(|id| id == "minecraft:explosion")
+        }
+        _ => false,
+    };
+    if resists {
+        return;
+    }
+    let mut spilled = Vec::new();
+    hurt(store, key, damage, rng, &mut spilled);
+    for record in spilled {
+        store.insert(record);
+    }
+}
+
 /// What the blocks on its way do to an item: lava and fire burn it unless it is made of
 /// netherite and the like, a cactus wears down any. Returns whether the item is gone.
-fn touch(store: &mut EntityStore, key: EntityKey, from: Vec3, blocks: &impl BlockGetter) -> bool {
+fn touch(
+    store: &mut EntityStore,
+    key: EntityKey,
+    from: Vec3,
+    blocks: &impl BlockGetter,
+    rng: &mut Rng,
+    spilled: &mut Vec<EntityRecord>,
+) -> bool {
     let touched = physics::touch_blocks(store, key, from, blocks);
     if touched == physics::Touched::default() {
         return false;
@@ -575,7 +646,7 @@ fn touch(store: &mut EntityStore, key: EntityKey, from: Vec3, blocks: &impl Bloc
     if touched.cactus {
         damage += 1;
     }
-    damage > 0 && hurt(store, key, damage)
+    damage > 0 && hurt(store, key, damage as f32, rng, spilled)
 }
 
 /// Vanilla `Item.isFireResistant`: Netherite gear, ancient debris, nether star, and heavy core

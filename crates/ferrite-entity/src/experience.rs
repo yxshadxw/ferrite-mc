@@ -36,11 +36,16 @@ pub struct OrbState {
     pub age: i32,
     /// Vanilla `count`: how many value-sized orbs were merged into this entity.
     pub count: i32,
+    pub health: i32,
 }
 
 impl Default for OrbState {
     fn default() -> Self {
-        Self { age: 0, count: 1 }
+        Self {
+            age: 0,
+            count: 1,
+            health: 5,
+        }
     }
 }
 
@@ -64,6 +69,19 @@ pub fn value(data: &EntityData) -> i32 {
 
 fn set_value(data: &mut EntityData, value: i32) {
     data.metadata.set(VALUE, MetaValue::Int(value));
+}
+
+/// What a blast does to an orb (`ExperienceOrb.hurtServer`).
+pub fn blast(store: &mut EntityStore, key: EntityKey, damage: f32) {
+    let Some(orb) = store.data_mut(key).and_then(|data| data.orb.as_mut()) else {
+        return;
+    };
+    orb.health = (orb.health as f32 - damage) as i32;
+    if orb.health <= 0
+        && let Some(flags) = store.flags_mut(key)
+    {
+        flags.set(Flags::REMOVED, true);
+    }
 }
 
 /// A new orb (vanilla `new ExperienceOrb(level, x, y, z, value)`).

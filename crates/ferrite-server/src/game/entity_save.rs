@@ -1229,6 +1229,7 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
     if let Some(orb) = &data.orb {
         c.insert("OrbAge".into(), Tag::Int(orb.age));
         c.insert("OrbCount".into(), Tag::Int(orb.count));
+        c.insert("OrbHealth".into(), Tag::Int(orb.health));
         c.insert(
             "OrbValue".into(),
             Tag::Int(ferrite_entity::experience::value(data)),
@@ -2006,6 +2007,9 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                 .or_else(|| int(c, "Count"))
                 .unwrap_or(1)
                 .max(1),
+            health: int(c, "OrbHealth")
+                .or_else(|| int(c, "Health"))
+                .unwrap_or(5),
         });
         record.data.metadata.clear_dirty();
         return Some(record);

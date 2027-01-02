@@ -27676,12 +27676,20 @@ impl Region {
             )
             .and_then(|state| u16::try_from(state).ok())
             .is_some_and(|state| ferrite_data::block_props::get(state).fluid.is_some());
+        // `Explosion.shouldAffectBlocklikeEntities`
+        let blocklike = breaks || Self::mob_griefing(ctx);
         for key in self.entities.query_vec(area) {
-            if self
-                .entities
-                .flags(key)
-                .is_some_and(|flags| flags.has(ferrite_entity::Flags::REMOVED))
-            {
+            let Some(flags) = self.entities.flags(key) else {
+                continue;
+            };
+            if flags.has(Flags::REMOVED) {
+                continue;
+            }
+            let (is_item, is_orb) = (self.entities.data(key)).map_or((false, false), |data| {
+                (data.item.is_some(), data.orb.is_some())
+            });
+            // `ItemEntity.ignoreExplosion`
+            if is_item && !blocklike {
                 continue;
             }
             let (Some(pos), Some(bbox)) = (self.entities.pos(key), self.entities.bbox(key)) else {
@@ -27689,6 +27697,13 @@ impl Region {
             };
             let exposure = super::explosion::Exposure::new(source, center, bbox);
             let damage = super::explosion::damage(&exposure, power, pos);
+            if damage > 0.0 && !flags.has(Flags::INVULNERABLE) {
+                if is_item {
+                    item::blast(&mut self.entities, key, damage, &mut self.rng);
+                } else if is_orb {
+                    ferrite_entity::experience::blast(&mut self.entities, key, damage);
+                }
+            }
             // `VehicleEntity.ignoreExplosion`: a creeper that may not grief leaves them alone.
             if damage > 0.0 && breaks {
                 self.hurt_vehicle(ctx, key, damage, false, true, self.exploding);
@@ -27696,7 +27711,7 @@ impl Region {
             // `Explosion.shouldAffectBlocklikeEntities`, `BlockAttachedEntity.ignoreExplosion`.
             if damage > 0.0
                 && self.is_placed_entity(key)
-                && (breaks || Self::mob_griefing(ctx))
+                && blocklike
                 && !(drenched
                     && self.entities.data(key).is_some_and(|data| {
                         ferrite_data::entity_props::get(data.kind).key != "minecraft:armor_stand"
@@ -37711,6 +37726,61 @@ mod tests {
             // The blast reaches some forty cells of the floor, eight times.
             assert!(burning < 200, "{burning}");
         }
+    }
+
+    /// `ItemEntity.hurtServer` and `ExperienceOrb.hurtServer`: a blast destroys what lies near it,
+    /// but for a nether star. A box lets go of its contents, and a mob that may not grief leaves
+    /// everything.
+    #[tokio::test]
+    async fn a_blast_destroys_dropped_items() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let at = ferrite_math::Vec3::new(10.5, 66.0, 8.5);
+        let stack = |name: &str| ferrite_item::ItemStack::from_name(name).unwrap();
+        let mut full = stack("shulker_box");
+        full.components.insert(
+            ferrite_item::component_ids::CONTAINER,
+            ferrite_item::Component::Container(vec![stack("diamond"), stack("emerald")]),
+        );
+        let left = |carried: &ferrite_item::ItemStack, breaks: bool, invulnerable: bool| {
+            let mut region = Region::default();
+            region.held_chunks.insert(ChunkPos(0, 0), 1);
+            let still = ferrite_math::Vec3::ZERO;
+            let record = item::new_item_stack(at, still, carried, &mut region.rng);
+            let key = region.entities.insert(record);
+            (region.entities.flags_mut(key).unwrap()).set(Flags::INVULNERABLE, invulnerable);
+            region.explode([8.5, 66.5, 8.5], 2.0, breaks, &ctx);
+            let keys = region.entities.keys().to_vec();
+            let mut names: Vec<_> = (keys.into_iter())
+                .filter(|&key| !region.entities.flags(key).unwrap().has(Flags::REMOVED))
+                .filter_map(|key| item::full_stack(region.entities.data(key)?).name())
+                // What the blast breaks drops too.
+                .filter(|name| *name != "minecraft:dirt")
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(left(&stack("diamond"), true, false), [""; 0]);
+        assert_eq!(left(&stack("netherite_ingot"), true, false), [""; 0]);
+        assert_eq!(left(&stack("diamond"), true, true), ["minecraft:diamond"]);
+        assert_eq!(
+            left(&stack("nether_star"), true, false),
+            ["minecraft:nether_star"]
+        );
+        assert_eq!(
+            left(&full, true, false),
+            ["minecraft:diamond", "minecraft:emerald"]
+        );
+        (ctx.rules.lock().unwrap())
+            .set("mob_griefing", "false")
+            .unwrap();
+        assert_eq!(left(&stack("diamond"), false, false), ["minecraft:diamond"]);
+
+        let mut region = Region::default();
+        region.held_chunks.insert(ChunkPos(0, 0), 1);
+        let orb = (region.entities).insert(ferrite_entity::experience::new_orb(at, 3));
+        region.explode([8.5, 66.5, 8.5], 2.0, true, &ctx);
+        assert!(region.entities.flags(orb).unwrap().has(Flags::REMOVED));
     }
 
     /// `EndCrystal.hurtServer`: an explosion only takes an end crystal away.

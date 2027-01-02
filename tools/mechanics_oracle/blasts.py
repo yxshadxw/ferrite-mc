@@ -90,6 +90,41 @@ def chain(server, distance):
     return *broken(server), there, ""
 
 
+LYING = {
+    "dirt": 'item {X} {Item:{id:"dirt",count:9}}',
+    "netherite ingot": 'item {X} {Item:{id:"netherite_ingot",count:1}}',
+    "nether star": 'item {X} {Item:{id:"nether_star",count:1}}',
+    "invulnerable dirt": 'item {X} {Invulnerable:1b,Item:{id:"dirt",count:9}}',
+    "full shulker box": 'item {X} {Item:{id:"shulker_box",count:1,components:{container:['
+                        '{slot:0,item:{id:"dirt",count:3}},{slot:5,item:{id:"stone",count:4}}]}}}',
+    "full bundle": 'item {X} {Item:{id:"bundle",count:1,components:{bundle_contents:['
+                   '{id:"dirt",count:3},{id:"stone",count:4}]}}}',
+    "orb": "experience_orb {X} {Value:3s}",
+}
+
+
+def lying(server, what):
+    """What is left of something that lies three blocks from a TNT, or from a creeper that may not
+    grief."""
+    name, creeper = what
+    clean(server)
+    server.run(f"gamerule mob_griefing {'false' if creeper else 'true'}")
+    server.run(f"fill 0 {Y - 9} 0 16 {Y - 1} 16 obsidian")
+    server.run("summon " + LYING[name].replace("{X}", f"11.5 {Y} 8.5"))
+    server.step()
+    server.run(f"summon creeper 8.5 {Y} 8.5 {{ignited:1b,Fuse:1s,NoAI:0b}}" if creeper
+               else f"summon tnt 8.5 {Y} 8.5 {{fuse:1}}")
+    server.step(4)
+    left = []
+    for kind in ("dirt", "stone", "netherite_ingot", "nether_star", "shulker_box", "bundle"):
+        if "passed" in server.run(f'execute if entity @e[type=item,tag=!clock,nbt={{Item:{{id:"minecraft:{kind}"}}}}]'):
+            left.append(kind)
+    if "passed" in server.run("execute if entity @e[type=experience_orb]"):
+        left.append("orb")
+    server.run("gamerule mob_griefing true")
+    return 0, 0, " ".join(left), ""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--official", default=str(ROOT / "vanilla/26.3/server.jar"))
@@ -110,6 +145,8 @@ def main():
                 rows += [(f"crystal, {name}", hit, name) for name in HITS]
                 rows += [(f"{thrown}, no mob_griefing", no_griefing, thrown) for thrown in ("fireball", "wither_skull")]
                 rows += [(f"TNT {far} blocks from a crystal", chain, far) for far in (3, 6, 9)]
+                rows += [(f"{name} near TNT", lying, (name, False)) for name in LYING]
+                rows += [("dirt near a creeper, no mob_griefing", lying, ("dirt", True))]
                 for name, blast, what in rows:
                     counts, fires, second, answers = zip(*(blast(server, what) for _ in range(args.runs)))
                     print(f"{kind} | {name} | {min(counts)}-{max(counts)} | {min(fires)}-{max(fires)} | {sorted(set(second))} | "
