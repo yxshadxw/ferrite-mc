@@ -60,8 +60,18 @@ TNT로 바꾸고, `tnt_explodes`가 꺼져 있으면 없애기만 한다. `tools
 수정, TNT 수레, 화염구와 규칙 세 가지(`tnt_explodes`, `mob_griefing`, `block_drops`)를 공식 서버와 나란히 돌려 남은 블록,
 불붙은 수, 주인, 아이템, 도화선 범위가 같음을 확인했다(`raw/blocks/tnt_blocks.txt`).
 
-비교하다 본 다른 차이는 고치지 않았다: `/summon fireball`의 `ExplosionPower`를 읽지 않고 늘 1로 터진다. `/damage`가 엔드
-수정에는 듣지 않는다.
+## 화염구의 크기와 엔드 수정
+
+`/summon fireball`의 `ExplosionPower`를 읽어 그 크기로 터지고, `/damage`가 엔드 수정을 부순다. 수정은 폭발로 입은 피해가
+아니면 터지고, 엔더 드래곤이 준 피해는 받지 않는다. `tools/mechanics_oracle/blasts.py`로 화염구 7가지와 피해 8가지를 공식
+서버와 여섯 번씩 돌려, 부서진 블록 수의 범위가 겹치고 수정이 남는지와 명령의 답이 모두 같았다(`raw/blocks/blasts.txt`).
+
+비교하다 본 다른 차이 셋도 뒤에 고쳤다. 같은 도구에 줄을 더해 스물여덟 줄 모두 공식 서버와 같았다
+(`../extreme-4/raw/tick/blasts.txt`).
+
+- 화염구와 침대의 폭발은 닿은 빈칸 가운데 꽉 찬 블록 위의 칸 셋 중 하나꼴로 불을 붙인다. 전에는 한가운데 하나뿐이었다.
+- 폭발에 닿은 엔드 수정은 사라지기만 한다. 전에는 따라 터졌다.
+- `mob_griefing`이 꺼져 있으면 화염구와 위더 해골이 블록을 부수지 않고 불도 붙이지 않는다.
 
 ## 공식 서버 대조
 

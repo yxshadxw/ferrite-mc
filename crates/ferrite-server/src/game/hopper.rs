@@ -17,8 +17,8 @@ use ferrite_math::AABB;
 use ferrite_nbt::{Compound, Tag};
 use ferrite_world::BlockEntity;
 
-use super::anvil::AnvilChunkSource;
-use super::block_container;
+use super::anvil::{AnvilChunkSource, HopperMoves};
+use super::block_container::{self, AddedOne};
 use super::plugin_blocks::{BlockGuard, Holder};
 use ferrite_region::ChunkPos;
 
@@ -59,9 +59,35 @@ fn property_at<'a>(source: &AnvilChunkSource, [x, y, z]: [i32; 3], key: &str) ->
         .map(|(_, value)| *value)
 }
 
-/// The block a hopper pushes towards (vanilla `direction`), as an offset.
-pub fn facing(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Option<[i32; 3]> {
-    Some(match property_at(source, [x, y, z], "facing")? {
+/// Where a hopper pushes, and whether it works: no redstone power locks it.
+type Pushes = ([i32; 3], bool);
+
+/// What a hopper in this state does.
+fn hopper_in(state: u32) -> Option<Pushes> {
+    static STATES: std::sync::LazyLock<(u32, Vec<Pushes>)> = std::sync::LazyLock::new(|| {
+        let mut first = 0;
+        let mut states = Vec::new();
+        for id in 0..blocks::STATE_COUNT as u16 {
+            let Some(("minecraft:hopper", props)) = blocks::state(id) else {
+                continue;
+            };
+            if states.is_empty() {
+                first = u32::from(id);
+            }
+            let value = |key| props.iter().find(|(name, _)| *name == key).map(|(_, v)| *v);
+            let offset = value("facing")
+                .and_then(offset_of)
+                .expect("a hopper faces a side");
+            states.push((offset, value("enabled") != Some("false")));
+        }
+        (first, states)
+    });
+    let (first, states) = &*STATES;
+    states.get(state.checked_sub(*first)? as usize).copied()
+}
+
+fn offset_of(facing: &str) -> Option<[i32; 3]> {
+    Some(match facing {
         "down" => [0, -1, 0],
         "north" => [0, 0, -1],
         "south" => [0, 0, 1],
@@ -71,9 +97,12 @@ pub fn facing(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Option<[i32; 3]
     })
 }
 
-/// Vanilla `HopperBlock.ENABLED`: redstone power locks the hopper.
-pub fn enabled(source: &AnvilChunkSource, pos: [i32; 3]) -> bool {
-    property_at(source, pos, "enabled") != Some("false")
+/// The block a hopper pushes towards (vanilla `direction`), as an offset.
+pub fn facing(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Option<[i32; 3]> {
+    if let Some((offset, _)) = hopper_in(source.block(x, y, z)?) {
+        return Some(offset);
+    }
+    property_at(source, [x, y, z], "facing").and_then(offset_of)
 }
 
 fn number(entity: Option<&BlockEntity>, key: &str) -> i32 {
@@ -87,13 +116,9 @@ fn number(entity: Option<&BlockEntity>, key: &str) -> i32 {
 /// A hopper's items and cooldown from its block entity.
 pub fn load(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> HopperData {
     source
-        .with_block_entity(x, y, z, |entity| {
-            let mut items = block_container::load_items(entity);
-            items.truncate(SIZE);
-            HopperData {
-                items,
-                cooldown: number(entity, "TransferCooldown"),
-            }
+        .with_block_entity(x, y, z, |entity| HopperData {
+            items: block_container::load_first_items(entity, SIZE),
+            cooldown: number(entity, "TransferCooldown"),
         })
         .unwrap_or_else(|| HopperData {
             items: vec![ItemStack::empty(); SIZE],
@@ -340,7 +365,10 @@ fn insert_one(
 }
 
 /// The block entities behind the inventory at `pos`: both halves of a double chest.
-fn parts(source: &AnvilChunkSource, pos: [i32; 3]) -> Vec<[i32; 3]> {
+fn parts(source: &AnvilChunkSource, pos: [i32; 3], name: &str) -> Vec<[i32; 3]> {
+    if !name.ends_with("chest") {
+        return vec![pos];
+    }
     block_container::at(source, pos).map_or_else(|| vec![pos], |opened| opened.parts)
 }
 
@@ -356,6 +384,9 @@ pub struct Mover<'a> {
     own: Option<Holder>,
     /// Plugins kept an item from moving.
     refused: bool,
+    /// Whether the last item that [`push`] moved is alone in its container; `None` when plugins
+    /// were asked.
+    alone: Option<bool>,
 }
 
 impl<'a> Mover<'a> {
@@ -366,6 +397,7 @@ impl<'a> Mover<'a> {
             at,
             own,
             refused: false,
+            alone: None,
         }
     }
 
@@ -519,7 +551,7 @@ pub fn pull(
         return false;
     };
     let allowed = extract_slots(name, size);
-    for part in parts(source, above) {
+    for part in parts(source, above, name) {
         // The first filled slot is nearly always the one that moves, and only it is decoded.
         let Some((first, stack)) =
             block_container::first_filled_slot(source, part, size, allowed.iter())
@@ -657,7 +689,36 @@ fn push_towards(
         let disabled = super::dispenser::load(source, target).disabled;
         allowed = allowed.with_disabled_mask(disabled);
     }
-    let mut halves: Vec<_> = parts(source, target)
+    let parts = parts(source, target, name);
+    // Slots that take anything, and nobody to ask: the item can go in where the others are stored.
+    if let [part] = parts[..]
+        && !mover.moves()
+        && size <= 27
+        && matches!(
+            name.strip_prefix("minecraft:").unwrap_or(name),
+            "hopper" | "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper"
+        )
+    {
+        let mut unsure = false;
+        for stack in items.iter_mut().filter(|stack| !stack.is_empty()) {
+            match block_container::add_one(source, part, size, &stack.copy_with_count(1)) {
+                AddedOne::Yes { alone } => {
+                    shrink(stack);
+                    mover.alone = Some(alone);
+                    return Some(part);
+                }
+                AddedOne::No => {}
+                AddedOne::Unsure => {
+                    unsure = true;
+                    break;
+                }
+            }
+        }
+        if !unsure {
+            return None;
+        }
+    }
+    let mut halves: Vec<_> = parts
         .into_iter()
         .map(|part| (part, block_container::load_slots(source, part, size)))
         .collect();
@@ -674,6 +735,7 @@ fn push_towards(
                 shrink(&mut items[slot]);
                 let (index, was) = &taken;
                 block_container::store_slot(source, *part, name, (*index, was), stored);
+                mover.alone = Some(stored.iter().map(|stack| stack.count.max(0)).sum::<i32>() == 1);
                 return Some(*part);
             }
             let before = stored.clone();
@@ -1046,18 +1108,28 @@ impl Known {
     }
 }
 
-/// The hoppers a region ticks, with their transfer cooldown.
-#[derive(Debug, Default)]
-pub struct Hoppers {
-    // [PATCH NOTE: HOPPER-FXMAP-SORT-CACHE] FxMap + cached sorted position list avoids
-    // per-tick Vec allocation & O(H log H) sorting when hopper membership is unchanged.
-    known: FxMap<[i32; 3], Known>,
+/// One hopper a region ticks.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    pos: [i32; 3],
+    known: Known,
     /// Lithium-style idle cache: the combined write epoch of the hopper, the container above
     /// and the facing block when a scan found nothing to move. While it is unchanged (and no
     /// item entity is near) the slot scans are skipped.
-    idle: FxMap<[i32; 3], u64>,
-    sorted_positions: Vec<[i32; 3]>,
-    sorted_dirty: bool,
+    idle: Option<u64>,
+    /// [`AnvilChunkSource::foreign_epoch`] when `known` was last compared with the block. While
+    /// that stays, a cooldown counts down without a look at the block: what hoppers write is
+    /// known here already.
+    seen: Option<u64>,
+}
+
+/// The hoppers a region ticks, with their transfer cooldown.
+#[derive(Debug, Default)]
+pub struct Hoppers {
+    /// In the order they tick, by position, unless `dirty`.
+    kept: Vec<Kept>,
+    places: FxMap<[i32; 3], usize>,
+    dirty: bool,
 }
 
 /// The write epochs of the chunks a hopper reads: its own, the one above and the facing one.
@@ -1071,17 +1143,34 @@ fn scan_epoch(source: &AnvilChunkSource, pos: [i32; 3]) -> u64 {
 }
 
 impl Hoppers {
+    fn add(&mut self, pos: [i32; 3]) {
+        if let std::collections::hash_map::Entry::Vacant(place) = self.places.entry(pos) {
+            place.insert(self.kept.len());
+            self.kept.push(Kept {
+                pos,
+                known: Known::UNSYNCED,
+                idle: None,
+                seen: None,
+            });
+            self.dirty = true;
+        }
+    }
+
+    fn remove(&mut self, pos: [i32; 3]) -> Option<Kept> {
+        let at = self.places.remove(&pos)?;
+        let gone = self.kept.swap_remove(at);
+        if let Some(moved) = self.kept.get(at) {
+            self.places.insert(moved.pos, at);
+        }
+        self.dirty = true;
+        Some(gone)
+    }
+
     /// Registers the hopper at a position if there is one, drops it otherwise.
     pub fn observe(&mut self, source: &AnvilChunkSource, pos: [i32; 3]) {
         match name_at(source, pos) {
-            Some("minecraft:hopper") => {
-                if let std::collections::hash_map::Entry::Vacant(slot) = self.known.entry(pos) {
-                    slot.insert(Known::UNSYNCED);
-                    self.sorted_dirty = true;
-                }
-            }
-            Some(_) if self.known.remove(&pos).is_some() => self.sorted_dirty = true,
-            Some(_) => {}
+            Some("minecraft:hopper") => self.add(pos),
+            Some(_) => drop(self.remove(pos)),
             // An unloaded chunk tells us nothing; keep what we had.
             None => {}
         }
@@ -1127,71 +1216,76 @@ impl Hoppers {
         plugins: Option<&BlockGuard>,
     ) -> Vec<Composted> {
         let mut composted = Vec::new();
-        if self.known.is_empty() {
+        if self.kept.is_empty() {
             return composted;
         }
-        if self.sorted_dirty || self.sorted_positions.len() != self.known.len() {
-            self.sorted_positions.clear();
-            self.sorted_positions.extend(self.known.keys().copied());
-            self.sorted_positions.sort_unstable();
-            self.sorted_dirty = false;
+        if std::mem::take(&mut self.dirty) {
+            self.kept.sort_unstable_by_key(|hopper| hopper.pos);
+            self.places.clear();
+            let places = self.kept.iter().enumerate();
+            self.places
+                .extend(places.map(|(at, hopper)| (hopper.pos, at)));
         }
-        let positions = std::mem::take(&mut self.sorted_positions);
-        for &pos in &positions {
+        // Plugins that are asked about a move may write anywhere.
+        let asks = Mover::new(plugins, [0; 3], None).plugins.is_some();
+        let _moves = (!asks).then(HopperMoves::begin);
+        let mut gone = Vec::new();
+        // The chunk of the last hopper: whether it ticks, and its foreign epoch.
+        let mut last = (ChunkPos(i32::MIN, i32::MIN), false, 0);
+        for at in 0..self.kept.len() {
+            let hopper = self.kept[at];
+            let pos = hopper.pos;
+            let chunk = ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16));
+            if last.0 != chunk || asks {
+                let epoch = source.foreign_epoch(chunk.0, chunk.1);
+                last = (chunk, ticking.block_ticking(chunk), epoch);
+            }
+            let (_, ticks, foreign) = last;
             // A block entity ticks at block-ticking level: a hopper outside the simulation
             // distance keeps its cooldown and contents until a player comes close.
-            if !ticking.block_ticking(ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16))) {
+            if !ticks {
+                continue;
+            }
+            if hopper.known.cooldown > 1 && hopper.seen == Some(foreign) {
+                self.kept[at].known.cooldown -= 1;
                 continue;
             }
             // Idle fast-path: when the combined chunk write epochs are still the ones a scan
             // found nothing to move under, the hopper block, its enabled state, the block
             // entity and the neighbouring containers are unchanged. Skip the name lookup,
             // cooldown read and block-state reads; only nearby item entities can still wake it.
-            if self
+            if hopper
                 .idle
-                .get(&pos)
-                .is_some_and(|&epoch| epoch == scan_epoch(source, pos))
+                .is_some_and(|epoch| epoch == scan_epoch(source, pos))
                 && !entities_near(entities, pos)
                 && !vehicles_near(source, entities, pos)
             {
                 continue;
             }
-            if name_at(source, pos) != Some("minecraft:hopper") {
-                self.known.remove(&pos);
-                self.idle.remove(&pos);
-                self.sorted_dirty = true;
+            let state = source.block(pos[0], pos[1], pos[2]);
+            let Some((_, enabled)) = state.and_then(hopper_in) else {
+                gone.push(pos);
                 continue;
-            }
+            };
             // A borrowed read of the stored cooldown: no NBT clone, no write lock.
             let stored = source
                 .with_block_entity(pos[0], pos[1], pos[2], |entity| {
                     number(entity, "TransferCooldown")
                 })
                 .unwrap_or(0);
-            let known = self.known.get(&pos).copied().unwrap_or(Known::UNSYNCED);
-            let cooldown = known.current(stored);
+            let cooldown = hopper.known.current(stored);
             // `pushItemsTick`: the cooldown drops first, and the tick it reaches zero acts.
             if cooldown > 1 {
-                self.known.insert(
-                    pos,
-                    Known {
-                        cooldown: cooldown - 1,
-                        persisted: stored,
-                    },
-                );
+                self.kept[at].known = Known {
+                    cooldown: cooldown - 1,
+                    persisted: stored,
+                };
+                self.kept[at].seen = Some(foreign);
                 continue;
             }
             // Zero is written back only when nothing moves below: a move starts a new cooldown.
-            if !enabled(source, pos) {
-                self.settle(source, pos, stored);
-                continue;
-            }
-            let idle = self
-                .idle
-                .get(&pos)
-                .is_some_and(|&epoch| epoch == scan_epoch(source, pos));
-            if idle && !entities_near(entities, pos) && !vehicles_near(source, entities, pos) {
-                self.settle(source, pos, stored);
+            if !enabled {
+                self.settle(source, at, stored);
                 continue;
             }
             let mut data = load(source, pos);
@@ -1206,8 +1300,11 @@ impl Hoppers {
             let was = (mover.plugins.is_none()).then(|| data.items.clone());
             if let Some(target) = push(source, pos, &mut data.items, &mut mover) {
                 moved = true;
-                if !mover.refused && self.known.contains_key(&target) {
-                    self.delay_receiver(source, target, target < pos);
+                if !mover.refused
+                    && mover.alone != Some(false)
+                    && let Some(&receiver) = self.places.get(&target)
+                {
+                    self.delay_receiver(source, receiver, target < pos);
                 }
             } else if let Some(done) = push_composter(source, pos, &mut data.items, rng) {
                 moved = true;
@@ -1253,75 +1350,78 @@ impl Hoppers {
                     Some(was) => store_moved(source, pos, was, &data),
                     None => store(source, pos, &data),
                 }
-                self.idle.remove(&pos);
-                self.known.insert(
-                    pos,
-                    Known {
-                        cooldown: data.cooldown,
-                        persisted: data.cooldown,
-                    },
-                );
+                let hopper = &mut self.kept[at];
+                hopper.idle = None;
+                hopper.known = Known {
+                    cooldown: data.cooldown,
+                    persisted: data.cooldown,
+                };
+                hopper.seen = Some(foreign);
             } else {
-                self.settle(source, pos, stored);
+                self.settle(source, at, stored);
                 // Taken after the (unchanged) scan; any later write bumps the epoch.
-                self.idle.insert(pos, scan_epoch(source, pos));
+                self.kept[at].idle = Some(scan_epoch(source, pos));
             }
         }
-        self.sorted_positions = positions;
+        for pos in gone {
+            self.remove(pos);
+        }
         composted
     }
 
     /// Remembers a hopper that is off cooldown, writing the zero its block entity may still miss.
-    fn settle(&mut self, source: &AnvilChunkSource, pos: [i32; 3], stored: i32) {
+    fn settle(&mut self, source: &AnvilChunkSource, at: usize, stored: i32) {
+        let hopper = &mut self.kept[at];
         if stored != 0 {
-            store_cooldown(source, pos, 0);
+            store_cooldown(source, hopper.pos, 0);
         }
-        self.known.insert(
-            pos,
-            Known {
-                cooldown: 0,
-                persisted: 0,
-            },
-        );
+        hopper.known = Known {
+            cooldown: 0,
+            persisted: 0,
+        };
     }
 
     /// Vanilla `tryMoveInItem`: a hopper that was empty waits a whole cooldown before it passes
     /// the item on, one tick less when it already ticked this game tick.
-    fn delay_receiver(&mut self, source: &AnvilChunkSource, target: [i32; 3], ticked: bool) {
+    fn delay_receiver(&mut self, source: &AnvilChunkSource, at: usize, ticked: bool) {
+        let target = self.kept[at].pos;
         let items = block_container::load_slots(source, target, SIZE);
         if items.iter().map(|stack| stack.count.max(0)).sum::<i32>() != 1 {
             return;
         }
         store_cooldown(source, target, COOLDOWN);
-        self.known.insert(
-            target,
-            Known {
-                cooldown: COOLDOWN - i32::from(ticked),
-                persisted: COOLDOWN,
-            },
-        );
+        self.kept[at].known = Known {
+            cooldown: COOLDOWN - i32::from(ticked),
+            persisted: COOLDOWN,
+        };
     }
 
     /// Moves hoppers along with the half of a split region that owns them.
     pub fn split(&mut self, keep: impl Fn(i32, i32) -> bool) -> Self {
         let mut out = Self::default();
-        let moving: Vec<_> = self
-            .known
-            .keys()
-            .copied()
+        let moving: Vec<_> = (self.kept.iter())
+            .map(|hopper| hopper.pos)
             .filter(|pos| keep(pos[0], pos[2]))
             .collect();
         for pos in moving {
-            if let Some(cooldown) = self.known.remove(&pos) {
-                self.idle.remove(&pos);
-                out.known.insert(pos, cooldown);
-            }
+            out.take(self.remove(pos));
         }
         out
     }
 
     pub fn merge(&mut self, other: Self) {
-        self.known.extend(other.known);
+        for hopper in other.kept {
+            self.take(Some(hopper));
+        }
+    }
+
+    /// Takes a hopper over with its cooldown; it looks at the world again at its next turn.
+    fn take(&mut self, hopper: Option<Kept>) {
+        let Some(hopper) = hopper else {
+            return;
+        };
+        self.add(hopper.pos);
+        self.kept[self.places[&hopper.pos]].known = hopper.known;
     }
 }
 
@@ -1367,6 +1467,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What [`push_towards`] changes in the stored list is what it changed when it decoded all of it.
+    #[tokio::test]
+    async fn an_item_added_in_place_goes_where_the_decoded_stacks_say() {
+        let source = loaded().await;
+        let (here, there) = ([3, 65, 3], [5, 65, 3]);
+        let list_at = |pos: [i32; 3]| {
+            (source.block_entity(pos[0], pos[1], pos[2])).and_then(|e| e.data.get("Items").cloned())
+        };
+        let mut rng = Rng::new(91);
+        let mut seen = [0; 4];
+        for _ in 0..4000 {
+            let (name, size) = [("hopper", 5), ("dropper", 9)][rng.next_int(2) as usize];
+            let mut list = Vec::new();
+            for slot in 0..size as i8 {
+                if rng.next_int(5) == 0 {
+                    continue;
+                }
+                let mut entry = Compound::new();
+                let ids = [
+                    "minecraft:dirt",
+                    "minecraft:stone",
+                    "minecraft:dirt",
+                    "minecraft:oak_log",
+                ];
+                let id = match rng.next_int(40) {
+                    0 => "minecraft:air",
+                    1 => "minecraft:nothing_like_it",
+                    2 => "dirt",
+                    other => ids[other as usize % 4],
+                };
+                let count = [64, 64, 64, 64, 63, 1, 0][rng.next_int(61) as usize / 10];
+                let slot = if rng.next_int(60) == 0 { 0 } else { slot };
+                entry.insert("Slot".into(), Tag::Byte(slot));
+                entry.insert("id".into(), Tag::String(id.into()));
+                entry.insert("count".into(), Tag::Int(count));
+                if rng.next_int(60) == 0 {
+                    let mut components = Compound::new();
+                    components.insert("minecraft:repair_cost".into(), Tag::Int(3));
+                    entry.insert("components".into(), Tag::Compound(components));
+                }
+                list.push(entry);
+            }
+            for pos in [here, there] {
+                let type_id = 1;
+                let mut data = Compound::new();
+                data.insert("id".into(), Tag::String(format!("minecraft:{name}")));
+                let list = ferrite_nbt::List::Compound(list.clone());
+                data.insert("Items".into(), Tag::List(list));
+                (source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
+                    *entity = Some(BlockEntity { type_id, data });
+                    (true, ())
+                }))
+                .unwrap();
+            }
+            let one = ItemStack::from_name("dirt").unwrap();
+            let before = list_at(there);
+            let added = block_container::add_one(&source, there, size, &one);
+            let mut stored = block_container::load_slots(&source, here, size);
+            let taken = insert_one(&mut stored, SlotRange::Range(size), name, &one);
+            if let Some((slot, was)) = &taken {
+                block_container::store_slot(&source, here, name, (*slot, was), &stored);
+            }
+            let alone = stored.iter().map(|stack| stack.count.max(0)).sum::<i32>() == 1;
+            match added {
+                AddedOne::Unsure => assert_eq!(list_at(there), before),
+                AddedOne::No => assert!(taken.is_none() && list_at(there) == before),
+                AddedOne::Yes { alone: said } => {
+                    assert!(taken.is_some() && said == alone, "{before:?}");
+                    assert_eq!(list_at(there), list_at(here), "{before:?}");
+                }
+            }
+            seen[match added {
+                AddedOne::Yes { alone: true } => 0,
+                AddedOne::Yes { .. } => 1,
+                AddedOne::No => 2,
+                AddedOne::Unsure => 3,
+            }] += 1;
+        }
+        assert!(seen.iter().skip(1).all(|&count| count > 20), "{seen:?}");
+        // An empty list: the item is alone.
+        block_container::store_slots(
+            &source,
+            there,
+            "minecraft:hopper",
+            &vec![ItemStack::empty(); 5],
+        );
+        let one = ItemStack::from_name("dirt").unwrap();
+        let added = block_container::add_one(&source, there, 5, &one);
+        assert_eq!(added, AddedOne::Yes { alone: true });
     }
 
     #[test]
@@ -1698,7 +1889,7 @@ mod tests {
         for _ in 0..20 {
             hoppers.tick(&source, &mut entities, &mut rng);
         }
-        assert!(hoppers.idle.contains_key(&[12, 65, 12]));
+        assert!(hoppers.kept[hoppers.places[&[12, 65, 12]]].idle.is_some());
         fill_chest(
             &source,
             [12, 66, 12],

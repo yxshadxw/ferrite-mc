@@ -119,12 +119,14 @@ pub fn ensure_reach_loaded(
 
 /// Vanilla `Explosion.explode` block selection: one ray for each cell of the 16x16x16 cube's
 /// surface, stepping 0.3 blocks and decaying by `(resistance + 0.3) * 0.3` plus the loop's
-/// 0.225 per step. Returns the block positions in sorted order.
+/// 0.225 per step. Returns the block positions in sorted order, and adds the empty cells that the
+/// rays pass to `open`, which a blast that lights fires needs.
 pub fn explode_blocks(
     world: &impl BlockWorld,
     center: [f64; 3],
     power: f32,
     rng: &mut Rng,
+    mut open: Option<&mut Vec<[i32; 3]>>,
 ) -> Vec<[i32; 3]> {
     // [PATCH NOTE] Lithium-style 256-slot stack direct-mapped block cache + FxSet.
     // All 1,352 rays emanate from `center` and repeatedly traverse the same inner blocks;
@@ -197,12 +199,23 @@ pub fn explode_blocks(
             remaining -= last_cost;
             if remaining > 0.0 && last_explodable {
                 to_blow.insert(pos);
+            } else if last_cost == 0.0
+                && remaining > 0.0
+                && let Some(open) = &mut open
+                && open.last() != Some(&pos)
+            {
+                // Only air costs a ray nothing.
+                open.push(pos);
             }
             at[0] += direction[0] * RAY_STEP;
             at[1] += direction[1] * RAY_STEP;
             at[2] += direction[2] * RAY_STEP;
             remaining -= RAY_DECAY;
         }
+    }
+    if let Some(open) = open {
+        open.sort_unstable();
+        open.dedup();
     }
     let mut out: Vec<_> = to_blow.into_iter().collect();
     out.sort_unstable();
@@ -460,7 +473,7 @@ pub(super) mod tests {
         }
         world.set([1, -1, 0], "obsidian");
         let mut rng = Rng::new(7);
-        let destroyed = explode_blocks(&world, [0.5, 0.0, 0.5], TNT_POWER, &mut rng);
+        let destroyed = explode_blocks(&world, [0.5, 0.0, 0.5], TNT_POWER, &mut rng, None);
         assert!(destroyed.contains(&[0, -1, 0]), "{destroyed:?}");
         assert!(!destroyed.contains(&[1, -1, 0]), "{destroyed:?}");
         assert_eq!(
@@ -481,9 +494,15 @@ pub(super) mod tests {
             }
         }
         let mut rng = Rng::new(11);
-        let weak = explode_blocks(&world, [0.5, 0.5, 0.5], CREEPER_POWER, &mut rng);
+        let weak = explode_blocks(&world, [0.5, 0.5, 0.5], CREEPER_POWER, &mut rng, None);
         let mut rng = Rng::new(11);
-        let strong = explode_blocks(&world, [0.5, 0.5, 0.5], CHARGED_CREEPER_POWER, &mut rng);
+        let strong = explode_blocks(
+            &world,
+            [0.5, 0.5, 0.5],
+            CHARGED_CREEPER_POWER,
+            &mut rng,
+            None,
+        );
         assert!(
             strong.len() > weak.len(),
             "{} <= {}",
@@ -594,7 +613,7 @@ pub(super) mod tests {
         }
         source.set_block(2, 200, 1, obsidian).unwrap();
         let mut rng = Rng::new(3);
-        let destroyed = explode_blocks(&*source, [1.5, 201.0, 1.5], TNT_POWER, &mut rng);
+        let destroyed = explode_blocks(&*source, [1.5, 201.0, 1.5], TNT_POWER, &mut rng, None);
         assert!(destroyed.contains(&[1, 200, 1]), "{destroyed:?}");
         assert!(!destroyed.contains(&[2, 200, 1]), "{destroyed:?}");
         let dirt_id = ferrite_data::registries::id("minecraft:item", "minecraft:dirt").unwrap();

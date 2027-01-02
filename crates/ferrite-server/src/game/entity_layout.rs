@@ -713,6 +713,7 @@ fn split(key: &'static str, data: &EntityData, mut raw: Compound) -> (Compound, 
         "experience_orb" => {
             rename(&mut raw, "OrbAge", "Age");
             rename(&mut raw, "OrbCount", "Count");
+            rename(&mut raw, "OrbHealth", "Health");
             rename(&mut raw, "OrbValue", "Value");
         }
         "firework_rocket" => {
@@ -939,6 +940,7 @@ pub(super) fn from_vanilla(key: &str, saved: &Compound) -> Compound {
         "experience_orb" => {
             rename(&mut raw, "Age", "OrbAge");
             rename(&mut raw, "Count", "OrbCount");
+            rename(&mut raw, "Health", "OrbHealth");
             rename(&mut raw, "Value", "OrbValue");
         }
         "vex" => {

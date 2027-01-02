@@ -1524,6 +1524,29 @@ mod spawn_range_tests {
     }
 }
 
+/// Where the players of a region lie in memory, in the order a loop over them goes. A player is
+/// six kilobytes and little of it is still in the cache one tick later; a loop that reads a bit of
+/// everything would wait for each piece in turn.
+struct Ahead(Vec<*const Player>);
+
+impl Ahead {
+    /// What a tick reads of a player: all but what it looks at and its menu, which come first.
+    const TICK: std::ops::Range<usize> =
+        std::mem::offset_of!(Player, survival)..size_of::<Player>();
+    fn of(players: &HashMap<Uuid, Player>) -> Self {
+        Self(players.values().map(std::ptr::from_ref).collect())
+    }
+
+    /// Has player `at` brought in while others are still worked on.
+    #[inline]
+    fn fetch(&self, at: usize) {
+        if let Some(player) = self.0.get(at) {
+            let start = player.cast::<u8>().wrapping_add(Self::TICK.start);
+            ferrite_math::ahead::fetch_bytes(start, Self::TICK.len());
+        }
+    }
+}
+
 fn player_anger_targets(players: &HashMap<Uuid, Player>) -> Vec<(Uuid, ferrite_math::Vec3)> {
     players
         .iter()
@@ -2321,8 +2344,10 @@ pub struct Region {
     explosion_source: Option<Uuid>,
     /// The entity that blows up next, such as the primed TNT.
     exploding: Option<Uuid>,
-    /// Who threw [`Self::exploding`], mobs included.
+    /// Who lit or threw [`Self::exploding`], mobs included.
     thrower: Option<Uuid>,
+    /// The next blast leaves fires, as those of beds and large fireballs do.
+    blast_lights: bool,
     /// TNT blocks that a blast lit since the entities began to tick: they start in the next tick.
     lit_by_blasts: Vec<ferrite_entity::EntityKey>,
     /// The plugins that decide about blocks, while any does.
@@ -2566,6 +2591,7 @@ impl RegionData for Region {
             scratch_holder_positions: Vec::new(),
             explosion_source: None,
             thrower: None,
+            blast_lights: false,
             lit_by_blasts: Vec::new(),
             exploding: None,
             natural: None,
@@ -22421,7 +22447,7 @@ impl Region {
                     allowed,
                 );
             }
-            // Vanilla large fireball: a power-1 explosion that sets fires.
+            // Vanilla large fireball: an explosion of its `ExplosionPower` that sets fires.
             if matches!(
                 landing.kind,
                 arrow::Kind::Fireball | arrow::Kind::WitherSkull
@@ -22457,11 +22483,18 @@ impl Region {
                 let owner = landing
                     .owner
                     .filter(|&id| mob::kind_of_uuid(&self.entities, id).is_none());
+                let power = if fire {
+                    f32::from(landing.explosion_power)
+                } else {
+                    1.0
+                };
+                // `ExplosionInteraction.MOB`: without `mob_griefing` nothing breaks or burns.
+                let griefing = Self::mob_griefing(ctx);
                 self.queued_explosions.push((
                     [landing.pos.x, landing.pos.y, landing.pos.z],
-                    1.0,
-                    fire,
-                    true,
+                    power,
+                    fire && griefing,
+                    griefing,
                     owner,
                     Some((landing.uuid, landing.owner)),
                 ));
@@ -27341,6 +27374,7 @@ impl Region {
                 continue;
             }
             self.exploding = Some(tnt);
+            self.thrower = owner;
             self.explode_by_decay(
                 // `PrimedTnt.explode`: `getY(0.0625)`.
                 [
@@ -27521,17 +27555,8 @@ impl Region {
 
     /// `Explosion.getIndirectSourceEntity`: the living thing behind a blast. A mob is its own, TNT
     /// and projectiles have one, and beds, carts and end crystals have none.
-    fn blast_owner(&self, exploding: Option<Uuid>, lit_by: Option<Uuid>) -> Option<Uuid> {
-        if self.explosion_source.is_some() {
-            return self.explosion_source;
-        }
-        let id = exploding?;
-        let crystal = self.entities.keys().iter().any(|&key| {
-            (self.entities.data(key)).is_some_and(|data| {
-                data.uuid == id && data.kind == ferrite_entity::dragon::crystal_type()
-            })
-        });
-        lit_by.filter(|_| !crystal)
+    fn blast_owner(&self, thrower: Option<Uuid>) -> Option<Uuid> {
+        self.explosion_source.or(thrower)
     }
 
     /// `TntBlock.wasExploded`: primed TNT with a short fuse, without the sound of one that is lit.
@@ -27560,6 +27585,7 @@ impl Region {
     ) {
         let exploding = self.exploding.take();
         let thrower = self.thrower.take();
+        let fire = std::mem::take(&mut self.blast_lights);
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
@@ -27641,7 +27667,6 @@ impl Region {
             center[1] + radius,
             center[2] + radius,
         );
-        let mut chained = Vec::new();
         // What hangs on a wall survives a blast that starts in water.
         let drenched = source
             .block(
@@ -27651,12 +27676,20 @@ impl Region {
             )
             .and_then(|state| u16::try_from(state).ok())
             .is_some_and(|state| ferrite_data::block_props::get(state).fluid.is_some());
+        // `Explosion.shouldAffectBlocklikeEntities`
+        let blocklike = breaks || Self::mob_griefing(ctx);
         for key in self.entities.query_vec(area) {
-            if self
-                .entities
-                .flags(key)
-                .is_some_and(|flags| flags.has(ferrite_entity::Flags::REMOVED))
-            {
+            let Some(flags) = self.entities.flags(key) else {
+                continue;
+            };
+            if flags.has(Flags::REMOVED) {
+                continue;
+            }
+            let (is_item, is_orb) = (self.entities.data(key)).map_or((false, false), |data| {
+                (data.item.is_some(), data.orb.is_some())
+            });
+            // `ItemEntity.ignoreExplosion`
+            if is_item && !blocklike {
                 continue;
             }
             let (Some(pos), Some(bbox)) = (self.entities.pos(key), self.entities.bbox(key)) else {
@@ -27664,6 +27697,13 @@ impl Region {
             };
             let exposure = super::explosion::Exposure::new(source, center, bbox);
             let damage = super::explosion::damage(&exposure, power, pos);
+            if damage > 0.0 && !flags.has(Flags::INVULNERABLE) {
+                if is_item {
+                    item::blast(&mut self.entities, key, damage, &mut self.rng);
+                } else if is_orb {
+                    ferrite_entity::experience::blast(&mut self.entities, key, damage);
+                }
+            }
             // `VehicleEntity.ignoreExplosion`: a creeper that may not grief leaves them alone.
             if damage > 0.0 && breaks {
                 self.hurt_vehicle(ctx, key, damage, false, true, self.exploding);
@@ -27671,7 +27711,7 @@ impl Region {
             // `Explosion.shouldAffectBlocklikeEntities`, `BlockAttachedEntity.ignoreExplosion`.
             if damage > 0.0
                 && self.is_placed_entity(key)
-                && (breaks || Self::mob_griefing(ctx))
+                && blocklike
                 && !(drenched
                     && self.entities.data(key).is_some_and(|data| {
                         ferrite_data::entity_props::get(data.kind).key != "minecraft:armor_stand"
@@ -27732,20 +27772,26 @@ impl Region {
                     flags.set(ferrite_entity::Flags::NEEDS_SYNC, true);
                 }
             }
-            // An explosion breaks any end crystal it reaches, and that one blows up too.
-            if ferrite_entity::dragon::is_crystal(&self.entities, key) {
-                if let Some(flags) = self.entities.flags_mut(key) {
-                    flags.set(ferrite_entity::Flags::REMOVED, true);
-                }
-                chained.push((pos, self.entities.data(key).map(|data| data.uuid)));
+            // `EndCrystal.hurtServer`: a blast only takes an end crystal away.
+            if damage > 0.0
+                && ferrite_entity::dragon::is_crystal(&self.entities, key)
+                && let Some(flags) = self.entities.flags_mut(key)
+                && !flags.has(ferrite_entity::Flags::INVULNERABLE)
+            {
+                flags.set(ferrite_entity::Flags::REMOVED, true);
             }
         }
-        for (pos, crystal) in chained {
-            self.exploding = crystal;
-            self.explode_by_decay([pos.x, pos.y + 1.0, pos.z], 6.0, true, killer, decay, ctx);
-        }
+        // The empty cells the blast passes; `ServerExplosion.createFire` may light them.
+        let mut open = Vec::new();
         if !breaks {
             self.explosion_effects(center, power, 0, &player_knockbacks);
+            if fire {
+                let world =
+                    super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking);
+                let rng = &mut self.rng;
+                super::explosion::explode_blocks(&world, center, power, rng, Some(&mut open));
+                self.light_crater(source, open, ctx);
+            }
             return;
         }
         // Destroyed blocks, with the state read before it turns into air.
@@ -27760,7 +27806,13 @@ impl Region {
         {
             let mut world =
                 super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking);
-            destroyed = super::explosion::explode_blocks(&world, center, power, &mut self.rng);
+            destroyed = super::explosion::explode_blocks(
+                &world,
+                center,
+                power,
+                &mut self.rng,
+                fire.then_some(&mut open),
+            );
             // Bukkit fires BlockExplodeEvent before any block is removed; a cancel leaves the
             // terrain untouched. The event sees the same blocks the ray cast selected.
             if let Some((hooks, policy)) = self.damage_hooks(ctx) {
@@ -27840,7 +27892,7 @@ impl Region {
             // `TntBlock.dropFromExplosion` is false; `TntBlock.wasExploded` lights it instead.
             if ferrite_data::blocks::state(state).is_some_and(|(name, _)| name == "minecraft:tnt") {
                 if Self::tnt_explodes(ctx) {
-                    let owner = self.blast_owner(exploding, thrower.or(killer));
+                    let owner = self.blast_owner(thrower);
                     self.light_by_blast(pos, owner);
                 }
                 continue;
@@ -27863,6 +27915,41 @@ impl Region {
             self.updates.block_changed(*pos);
         }
         self.schedule_gravity(source, &destroyed);
+        if fire {
+            open.extend_from_slice(&destroyed);
+            self.light_crater(source, open, ctx);
+        }
+    }
+
+    /// `ServerExplosion.createFire`: each cell the blast reached burns one time in three when it is
+    /// empty and stands on a full block.
+    fn light_crater(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        cells: Vec<[i32; 3]>,
+        ctx: &TickContext,
+    ) {
+        let mut world =
+            super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
+                .with_signals(&ctx.signals);
+        for pos in cells {
+            if self.rng.next_int(3) != 0 {
+                continue;
+            }
+            let [x, y, z] = pos;
+            let block = |y| super::neighbors::BlockWorld::block(&world, x, y, z);
+            let solid = |state| ferrite_data::block_props::get(state).is_solid_render;
+            if block(y).is_some_and(|state| ferrite_data::block_props::get(state).is_air)
+                && block(y - 1).is_some_and(solid)
+                && let Some(state) = super::fire::placement_state(&world, pos)
+                && self.may_light(pos, "EXPLOSION", None, serde_json::Value::Null)
+            {
+                ferrite_fluid::FluidWorld::set_block(&mut world, x, y, z, u32::from(state));
+                let delay = super::fire::tick_delay(&mut self.rng);
+                self.fire.schedule(pos, delay);
+                self.updates.block_changed(pos);
+            }
+        }
     }
     /// Spawns what a player threw (Q, clicks outside a screen, overflowing crafts) as item
     /// entities in front of it. The entities carry the stacks' components.
@@ -28899,7 +28986,9 @@ impl Region {
             .of(ctx.dimension)
             .clone();
         let shown = fight_fanout::Holding::players();
-        for (&id, p) in players.iter_mut() {
+        let ahead = Ahead::of(&players);
+        for (at, (&id, p)) in players.iter_mut().enumerate() {
+            ahead.fetch(at + 1);
             // The first tick of a login reads the parrot save, then announces it to viewers.
             // Shoulder state is keyed by player UUID, so it survives region and dimension
             // hand-offs without living in any one region's entity store.
@@ -29172,35 +29261,13 @@ impl Region {
             }
         }
         stage!("explosions");
-        // Vanilla `BedBlock.explodeBed` runs the ordinary `Explosion` and leaves fire behind.
         for (center, power, fire, breaks, killer, exploding) in explosions {
             (self.exploding, self.thrower) = match exploding {
                 Some((id, thrower)) => (Some(id), thrower),
                 None => (None, None),
             };
+            self.blast_lights = fire;
             self.explode_by(center, power, breaks, killer, ctx);
-            if fire && let Some(source) = ctx.source.as_deref() {
-                let pos = [
-                    center[0].floor() as i32,
-                    center[1].floor() as i32,
-                    center[2].floor() as i32,
-                ];
-                let mut world =
-                    super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
-                        .with_signals(&ctx.signals);
-                if let Some(state) = super::fire::placement_state(&world, pos)
-                    && self.may_light(pos, "EXPLOSION", None, serde_json::Value::Null)
-                {
-                    ferrite_fluid::FluidWorld::set_block(
-                        &mut world,
-                        pos[0],
-                        pos[1],
-                        pos[2],
-                        u32::from(state),
-                    );
-                    self.updates.block_changed(pos);
-                }
-            }
         }
         self.hear_events(ctx, true);
         stage!("buttons-and-block-updates");
@@ -31045,9 +31112,10 @@ impl Region {
         aggro: Option<Uuid>,
         credit: Option<Uuid>,
     ) -> bool {
-        self.damage_entity_with(uuid, amount, origin, aggro, credit, false)
+        self.damage_entity_with(uuid, amount, origin, aggro, credit, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn damage_entity_with(
         &mut self,
         uuid: Uuid,
@@ -31056,6 +31124,7 @@ impl Region {
         aggro: Option<Uuid>,
         credit: Option<Uuid>,
         bypass_armor: bool,
+        explosion: bool,
     ) -> bool {
         let key = self.entities.keys().iter().copied().find(|key| {
             self.entities
@@ -31065,6 +31134,18 @@ impl Region {
         let Some(key) = key else {
             return false;
         };
+        // `EndCrystal.hurtServer`: any damage breaks it, and it blows up unless a blast did.
+        if ferrite_entity::dragon::is_crystal(&self.entities, key) {
+            if let Some(flags) = self.entities.flags_mut(key) {
+                flags.set(ferrite_entity::Flags::REMOVED, true);
+            }
+            if let Some(at) = self.entities.pos(key).filter(|_| !explosion) {
+                let center = [at.x, at.y, at.z];
+                let crystal = Some((uuid, None));
+                (self.queued_explosions).push((center, 6.0, false, true, credit, crystal));
+            }
+            return true;
+        }
         let source = origin.map(|p| ferrite_math::Vec3::new(p[0], p[1], p[2]));
         // The causing player gets the kill (loot with `killed_by_player`, advancements).
         if let Some(player) = credit {
@@ -31419,7 +31500,7 @@ impl Region {
         let dies_normally = mob::state(&self.entities, key)
             .is_some_and(|state| state.kind != mob::MobKind::EnderDragon);
         if dies_normally {
-            self.damage_entity_with(uuid, f32::MAX, None, None, None, true);
+            self.damage_entity_with(uuid, f32::MAX, None, None, None, true, false);
             if mob::state(&self.entities, key).is_some_and(|state| state.is_dead()) {
                 return true;
             }
@@ -37486,11 +37567,16 @@ mod tests {
         let (player, mob, thrown) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         type Blast = (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
         // The mob that blows up, the thing that does, who threw it, the player behind it.
-        let blasts: [(Blast, Option<Uuid>); 5] = [
+        let blasts: [(Blast, Option<Uuid>); 6] = [
             ((None, None, None, None), None),
             ((Some(mob), Some(mob), None, None), Some(mob)),
             ((None, Some(thrown), Some(mob), None), Some(mob)),
-            ((None, Some(thrown), None, Some(player)), Some(player)),
+            (
+                (None, Some(thrown), Some(player), Some(player)),
+                Some(player),
+            ),
+            // So has an end crystal.
+            ((None, Some(thrown), None, Some(player)), None),
             // A bed has a player behind it but is no entity.
             ((None, None, None, Some(player)), None),
         ];
@@ -37538,6 +37624,189 @@ mod tests {
         assert!(ferrite_entity::tnt::primed(&region.entities).is_empty());
         let dropped = ground_stacks(&region);
         assert!((dropped.iter()).all(|stack| stack.name() != Some("minecraft:tnt")));
+    }
+
+    /// `LargeFireball`: `ExplosionPower` is read, saved and what it blows up with.
+    #[tokio::test]
+    async fn a_fireball_blows_up_with_its_explosion_power() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(8, 65, 8, stone).unwrap();
+        for (nbt, power) in [
+            ("{}", 1),
+            ("{ExplosionPower:4b}", 4),
+            ("{ExplosionPower:0b}", 0),
+        ] {
+            let mut nbt = match ferrite_nbt::snbt::parse(nbt).unwrap() {
+                ferrite_nbt::Tag::Compound(nbt) => nbt,
+                other => panic!("{other:?}"),
+            };
+            let id = ferrite_nbt::Tag::String("minecraft:fireball".into());
+            nbt.insert("id".into(), id);
+            let pos = ferrite_nbt::List::Double(vec![8.5, 67.0, 8.5]);
+            nbt.insert("Pos".into(), ferrite_nbt::Tag::List(pos));
+            let mut record = super::super::entity_save::entity_from_nbt(&nbt).unwrap();
+            record.vel = ferrite_math::Vec3::new(0.0, -1.0, 0.0);
+            let saved = super::super::entity_save::entity_to_nbt(&record).unwrap();
+            assert_eq!(saved["ExplosionPower"], ferrite_nbt::Tag::Byte(power));
+            let mut region = Region::default();
+            region.held_chunks.insert(ChunkPos(0, 0), 1);
+            region.entities.insert(record);
+            for _ in 0..5 {
+                region.tick_arrows(&ctx);
+            }
+            let blown: Vec<f32> = region.queued_explosions.iter().map(|e| e.1).collect();
+            assert_eq!(blown, [f32::from(power)]);
+        }
+    }
+
+    /// `LargeFireball.onHit` and `WitherSkull.onHit` blow up as a mob does.
+    #[tokio::test]
+    async fn fireballs_and_wither_skulls_obey_mob_griefing() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(8, 65, 8, stone).unwrap();
+        for griefing in [true, false] {
+            (ctx.rules.lock().unwrap())
+                .set("mob_griefing", if griefing { "true" } else { "false" })
+                .unwrap();
+            for (id, lights) in [("fireball", true), ("wither_skull", false)] {
+                let mut nbt = ferrite_nbt::Compound::default();
+                let id = ferrite_nbt::Tag::String(format!("minecraft:{id}"));
+                nbt.insert("id".into(), id);
+                let pos = ferrite_nbt::List::Double(vec![8.5, 67.0, 8.5]);
+                nbt.insert("Pos".into(), ferrite_nbt::Tag::List(pos));
+                let mut record = super::super::entity_save::entity_from_nbt(&nbt).unwrap();
+                record.vel = ferrite_math::Vec3::new(0.0, -1.0, 0.0);
+                let mut region = Region::default();
+                region.held_chunks.insert(ChunkPos(0, 0), 1);
+                region.entities.insert(record);
+                for _ in 0..5 {
+                    region.tick_arrows(&ctx);
+                }
+                let blown: Vec<_> = (region.queued_explosions.iter())
+                    .map(|e| (e.2, e.3))
+                    .collect();
+                assert_eq!(blown, [(lights && griefing, griefing)]);
+            }
+        }
+    }
+
+    /// `ServerExplosion.createFire`: about every third empty cell over a full block burns, cells
+    /// that were empty before included, and only when the blast lights fires.
+    #[tokio::test]
+    async fn a_blast_that_lights_fires_burns_its_crater() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let bedrock = u32::from(ferrite_data::blocks::default_state("bedrock").unwrap());
+        for lights in [false, true] {
+            let mut burning = 0;
+            for _ in 0..8 {
+                for (x, z) in (2..15).flat_map(|x| (2..15).map(move |z| (x, z))) {
+                    source.set_block(x, 65, z, bedrock).unwrap();
+                    source.set_block(x, 66, z, 0).unwrap();
+                }
+                let mut region = Region::default();
+                region.held_chunks.insert(ChunkPos(0, 0), 1);
+                region.blast_lights = lights;
+                region.explode([8.5, 66.5, 8.5], 2.0, true, &ctx);
+                assert!(!region.blast_lights);
+                burning += (2..15)
+                    .flat_map(|x| (2..15).map(move |z| (x, z)))
+                    .filter(|&(x, z)| {
+                        (source.block(x, 66, z))
+                            .and_then(|state| ferrite_data::blocks::state(state as u16))
+                            .is_some_and(|(name, _)| name == "minecraft:fire")
+                    })
+                    .count();
+            }
+            assert_eq!(burning > 0, lights, "{burning}");
+            // The blast reaches some forty cells of the floor, eight times.
+            assert!(burning < 200, "{burning}");
+        }
+    }
+
+    /// `ItemEntity.hurtServer` and `ExperienceOrb.hurtServer`: a blast destroys what lies near it,
+    /// but for a nether star. A box lets go of its contents, and a mob that may not grief leaves
+    /// everything.
+    #[tokio::test]
+    async fn a_blast_destroys_dropped_items() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let at = ferrite_math::Vec3::new(10.5, 66.0, 8.5);
+        let stack = |name: &str| ferrite_item::ItemStack::from_name(name).unwrap();
+        let mut full = stack("shulker_box");
+        full.components.insert(
+            ferrite_item::component_ids::CONTAINER,
+            ferrite_item::Component::Container(vec![stack("diamond"), stack("emerald")]),
+        );
+        let left = |carried: &ferrite_item::ItemStack, breaks: bool, invulnerable: bool| {
+            let mut region = Region::default();
+            region.held_chunks.insert(ChunkPos(0, 0), 1);
+            let still = ferrite_math::Vec3::ZERO;
+            let record = item::new_item_stack(at, still, carried, &mut region.rng);
+            let key = region.entities.insert(record);
+            (region.entities.flags_mut(key).unwrap()).set(Flags::INVULNERABLE, invulnerable);
+            region.explode([8.5, 66.5, 8.5], 2.0, breaks, &ctx);
+            let keys = region.entities.keys().to_vec();
+            let mut names: Vec<_> = (keys.into_iter())
+                .filter(|&key| !region.entities.flags(key).unwrap().has(Flags::REMOVED))
+                .filter_map(|key| item::full_stack(region.entities.data(key)?).name())
+                // What the blast breaks drops too.
+                .filter(|name| *name != "minecraft:dirt")
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(left(&stack("diamond"), true, false), [""; 0]);
+        assert_eq!(left(&stack("netherite_ingot"), true, false), [""; 0]);
+        assert_eq!(left(&stack("diamond"), true, true), ["minecraft:diamond"]);
+        assert_eq!(
+            left(&stack("nether_star"), true, false),
+            ["minecraft:nether_star"]
+        );
+        assert_eq!(
+            left(&full, true, false),
+            ["minecraft:diamond", "minecraft:emerald"]
+        );
+        (ctx.rules.lock().unwrap())
+            .set("mob_griefing", "false")
+            .unwrap();
+        assert_eq!(left(&stack("diamond"), false, false), ["minecraft:diamond"]);
+
+        let mut region = Region::default();
+        region.held_chunks.insert(ChunkPos(0, 0), 1);
+        let orb = (region.entities).insert(ferrite_entity::experience::new_orb(at, 3));
+        region.explode([8.5, 66.5, 8.5], 2.0, true, &ctx);
+        assert!(region.entities.flags(orb).unwrap().has(Flags::REMOVED));
+    }
+
+    /// `EndCrystal.hurtServer`: an explosion only takes an end crystal away.
+    #[tokio::test]
+    async fn a_blast_takes_end_crystals_without_blowing_them_up() {
+        let source = loaded_source().await;
+        let ctx = blast_context(&source);
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        // Out of reach of the blast, in reach of the one a crystal would make.
+        source.set_block(14, 66, 8, stone).unwrap();
+        for (x, invulnerable, stays) in
+            [(11.5, false, false), (11.5, true, true), (1.5, false, true)]
+        {
+            let mut region = Region::default();
+            region.held_chunks.insert(ChunkPos(0, 0), 1);
+            let at = ferrite_math::Vec3::new(x, 66.0, 8.5);
+            let key = (region.entities).insert(ferrite_entity::dragon::new_crystal(at));
+            (region.entities.flags_mut(key).unwrap()).set(Flags::INVULNERABLE, invulnerable);
+            region.explode([8.5, 66.5, 8.5], 2.0, true, &ctx);
+            assert_eq!(
+                !region.entities.flags(key).unwrap().has(Flags::REMOVED),
+                stays
+            );
+            assert!(region.queued_explosions.is_empty());
+            assert_eq!(source.block(14, 66, 8), Some(stone as _));
+        }
     }
 
     fn blast_context(source: &Arc<super::super::anvil::AnvilChunkSource>) -> TickContext {
@@ -38069,6 +38338,28 @@ mod tests {
         // The same spin does not pick the same mob again, and never the one out of reach.
         assert!(spin_victims(&region.entities, bbox, &mut hit).is_empty());
         assert!(!hit.contains(&far_uuid));
+    }
+
+    #[test]
+    fn damage_breaks_an_end_crystal() {
+        let player = Some(Uuid::from_u128(5));
+        for explosion in [false, true] {
+            let mut region = Region::default();
+            let at = ferrite_math::Vec3::new(0.5, 64.0, 0.5);
+            let record = ferrite_entity::dragon::new_crystal(at);
+            let uuid = record.data.uuid;
+            let key = region.entities.insert(record);
+            let hit = |region: &mut Region| {
+                region.damage_entity_with(uuid, 0.0, None, player, player, false, explosion)
+            };
+            assert!(hit(&mut region));
+            hit(&mut region);
+            assert!(region.entities.flags(key).unwrap().has(Flags::REMOVED));
+            let center = [0.5, 64.0, 0.5];
+            let blast = (center, 6.0, false, true, player, Some((uuid, None)));
+            let expected = if explosion { vec![] } else { vec![blast] };
+            assert_eq!(region.queued_explosions, expected);
+        }
     }
 
     #[test]

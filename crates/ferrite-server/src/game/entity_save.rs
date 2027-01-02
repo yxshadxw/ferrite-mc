@@ -820,6 +820,9 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
             }
         }
         use ferrite_entity::arrow::Kind;
+        if ferrite_entity::arrow::kind_of(data) == Some(Kind::Fireball) {
+            c.insert("ExplosionPower".into(), Tag::Byte(arrow.explosion_power));
+        }
         let plain = match ferrite_entity::arrow::kind_of(data) {
             Some(Kind::Snowball | Kind::Egg | Kind::EnderPearl | Kind::ExperienceBottle) => {
                 Some(props.key)
@@ -1226,6 +1229,7 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
     if let Some(orb) = &data.orb {
         c.insert("OrbAge".into(), Tag::Int(orb.age));
         c.insert("OrbCount".into(), Tag::Int(orb.count));
+        c.insert("OrbHealth".into(), Tag::Int(orb.health));
         c.insert(
             "OrbValue".into(),
             Tag::Int(ferrite_entity::experience::value(data)),
@@ -1546,6 +1550,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                 dealt_damage: boolean(c, "DealtDamage"),
                 ..Default::default()
             },
+            explosion_power: int(c, "ExplosionPower").map_or(1, |power| power as i8),
         });
         if let Some(Tag::Compound(item)) = c.get("item").or_else(|| c.get("Item")) {
             arrow_item = ferrite_item::ItemStack::from_nbt(item)
@@ -2002,6 +2007,9 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                 .or_else(|| int(c, "Count"))
                 .unwrap_or(1)
                 .max(1),
+            health: int(c, "OrbHealth")
+                .or_else(|| int(c, "Health"))
+                .unwrap_or(5),
         });
         record.data.metadata.clear_dirty();
         return Some(record);

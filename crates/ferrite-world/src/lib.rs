@@ -539,6 +539,19 @@ impl PalettedContainer {
             self.palette[raw as usize]
         }
     }
+    /// Where the value at `index` is stored: its word and the start of the palette. For asking for
+    /// that memory ahead of [`Self::get_in_bounds`].
+    #[inline]
+    pub fn places_of(&self, index: usize) -> (*const u64, *const u32) {
+        let word = match self.bits {
+            0 => self.data.as_ptr(),
+            bits => self
+                .data
+                .as_ptr()
+                .wrapping_add(index / (64 / usize::from(bits))),
+        };
+        (word, self.palette.as_ptr())
+    }
     pub fn set(&mut self, index: usize, value: u32) -> Result<(), PaletteError> {
         if index >= self.kind.len() {
             return Err(PaletteError::Index);

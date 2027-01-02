@@ -21,6 +21,22 @@ use tokio::sync::mpsc::UnboundedSender;
 
 type CachedChunkSlot = Option<((i32, i32), Arc<ferrite_world::Chunk>)>;
 
+/// A chunk and its framed updates.
+type FramedChunk = ((i32, i32), Arc<[u8]>);
+
+/// The framed updates of the chunks in `view`, in the order of `chunks`.
+fn join_view(chunks: &[FramedChunk], view: u64) -> Arc<[u8]> {
+    if view.is_power_of_two() {
+        return Arc::clone(&chunks[view.trailing_zeros() as usize].1);
+    }
+    let seen = || (0..chunks.len()).filter(|bit| view >> bit & 1 == 1);
+    let mut bytes = Vec::with_capacity(seen().map(|bit| chunks[bit].1.len()).sum());
+    for bit in seen() {
+        bytes.extend_from_slice(&chunks[bit].1);
+    }
+    bytes.into()
+}
+
 /// The block updates one chunk collected this tick. Fan-out happens once at flush time under a
 /// single `tracking` lock, encoding each update only when the chunk has viewers and
 /// pre-framing each chunk's updates into one `SharedFramedBytes` buffer when the server's
@@ -430,45 +446,29 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
                 }
                 return;
             }
-            // Group multi-chunk updates per viewer so each viewer pays 1 `observers.get` lookup
-            // and 1 outbound mutex lock/wakeup instead of `O(chunks)` per tick.
-            // Keep the per-viewer lists alive across ticks so their map entries and Vec
-            // capacities are reused; at 800 viewers draining the map allocated 800 Vecs a tick.
-            type ViewerChunks = (FxMap<uuid::Uuid, Vec<Arc<[u8]>>>, Vec<uuid::Uuid>);
+            // One message for each viewer: which of these chunks it has is one bit each, and
+            // viewers with the same chunks share the same joined bytes.
             thread_local! {
-                static VIEWER_CHUNKS: RefCell<ViewerChunks> =
-                    RefCell::new((FxMap::default(), Vec::new()));
+                static VIEWS: RefCell<FxMap<uuid::Uuid, u64>> = RefCell::new(FxMap::default());
             }
-            VIEWER_CHUNKS.with(|cell| {
-                let mut state = cell.borrow_mut();
-                let (per_viewer, active) = &mut *state;
-                active.clear();
+            VIEWS.with(|cell| {
+                let views = &mut *cell.borrow_mut();
                 let observers = self.tracking.lock().unwrap();
-                for (chunk, shared) in encoded {
-                    for &uuid in observers.viewers_of(world_id, chunk) {
-                        let chunks = per_viewer.entry(uuid).or_default();
-                        if chunks.is_empty() {
-                            active.push(uuid);
+                for part in encoded.chunks(64) {
+                    views.clear();
+                    for (bit, (chunk, _)) in part.iter().enumerate() {
+                        for &uuid in observers.viewers_of(world_id, *chunk) {
+                            *views.entry(uuid).or_default() |= 1 << bit;
                         }
-                        chunks.push(Arc::clone(&shared));
                     }
-                }
-                for &uuid in active.iter() {
-                    if let Some(chunks) = per_viewer.get_mut(&uuid) {
-                        if let Some((_, _, outbound)) = observers.get(&uuid) {
-                            if chunks.len() == 1 {
-                                let _ = outbound
-                                    .send(Outbound::SharedFramedBytes(chunks.pop().unwrap()));
-                            } else {
-                                let batch = std::mem::take(chunks);
-                                let _ = outbound.send(Outbound::SharedFramedBatch(batch));
-                            }
-                        }
-                        chunks.clear();
+                    let mut joined: FxMap<u64, Arc<[u8]>> = FxMap::default();
+                    for (uuid, &view) in views.iter() {
+                        let Some((_, _, outbound)) = observers.get(uuid) else {
+                            continue;
+                        };
+                        let shared = joined.entry(view).or_insert_with(|| join_view(part, view));
+                        let _ = outbound.send(Outbound::SharedFramedBytes(Arc::clone(shared)));
                     }
-                }
-                if per_viewer.len() > active.len().saturating_add(256) {
-                    per_viewer.retain(|key, _| active.contains(key));
                 }
             });
             return;

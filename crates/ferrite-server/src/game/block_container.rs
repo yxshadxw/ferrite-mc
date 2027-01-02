@@ -228,7 +228,7 @@ pub fn store_command_slots(
 pub fn load_slots(source: &AnvilChunkSource, [x, y, z]: [i32; 3], size: usize) -> Vec<ItemStack> {
     // Decoded where it is stored: a copy of a full container is hundreds of allocations.
     let mut items = source
-        .with_block_entity(x, y, z, load_items)
+        .with_block_entity(x, y, z, |entity| load_first_items(entity, size.min(SIZE)))
         .unwrap_or_default();
     items.resize(size, ItemStack::empty());
     items
@@ -394,6 +394,101 @@ pub fn store_slot(
     if !matches!(stored, Ok(true)) {
         store_slots(source, pos, block, items);
     }
+}
+
+/// What [`add_one`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AddedOne {
+    /// The item went in; whether it is alone in there.
+    Yes { alone: bool },
+    /// No slot takes it.
+    No,
+    /// Not a list of plain stacks, each in a slot of its own and in order: nothing was touched,
+    /// and [`load_slots`] has to look at it.
+    Unsure,
+}
+
+/// Puts `one` item without components into the first of `size` slots that takes it, where the
+/// items are stored: none of the other stacks is decoded.
+pub(super) fn add_one(
+    source: &AnvilChunkSource,
+    [x, y, z]: [i32; 3],
+    size: usize,
+    one: &ItemStack,
+) -> AddedOne {
+    let (Some(name), true) = (one.name(), one.components.is_empty()) else {
+        return AddedOne::Unsure;
+    };
+    let most = one.max_stack_size();
+    let result = source.edit_block_entity(x, y, z, |entity| {
+        let list = match (entity.as_mut())
+            .and_then(|entity| entity.data.iter_mut().find(|(key, _)| *key == "Items"))
+        {
+            Some((_, Tag::List(List::Compound(list)))) => list,
+            _ => return (false, AddedOne::Unsure),
+        };
+        let (mut next, mut held) = (0, 0);
+        // The entry to grow, or the place for a new one and its slot.
+        let (mut grows, mut free) = (None, None);
+        let mut last = name;
+        for (at, entry) in list.iter().enumerate() {
+            let Some((slot, id, count)) = plain(entry) else {
+                return (false, AddedOne::Unsure);
+            };
+            if id != last && id != name {
+                match ferrite_item::item_id(id) {
+                    // These count as an empty slot, or are spelled another way.
+                    None | Some(ferrite_item::AIR) => return (false, AddedOne::Unsure),
+                    Some(item) if item == one.item => return (false, AddedOne::Unsure),
+                    Some(_) => last = id,
+                }
+            }
+            if slot < next || slot >= size {
+                return (false, AddedOne::Unsure);
+            }
+            if grows.is_none() && free.is_none() {
+                if slot > next {
+                    free = Some((at, next));
+                } else if id == name && count < most {
+                    grows = Some(at);
+                }
+            }
+            next = slot + 1;
+            held += count;
+        }
+        if let Some(at) = grows {
+            let count = list[at].iter_mut().find(|(key, _)| *key == "count");
+            if let Some((_, Tag::Int(count))) = count {
+                *count += 1;
+            }
+        } else if let Some((at, slot)) = free.or((next < size).then_some((list.len(), next)))
+            && let Ok(slot) = i8::try_from(slot)
+            && let Some(mut entry) = super::item_keep::to_nbt_keeping_item(one)
+        {
+            entry.insert("Slot".into(), Tag::Byte(slot));
+            list.insert(at, entry);
+        } else {
+            return (false, AddedOne::No);
+        }
+        (true, AddedOne::Yes { alone: held == 0 })
+    });
+    result.unwrap_or(AddedOne::Unsure)
+}
+
+/// Slot, item and count of a stored stack with nothing else to it.
+fn plain(entry: &Compound) -> Option<(usize, &str, i32)> {
+    let (mut slot, mut id, mut count) = (None, None, None);
+    for (key, value) in entry {
+        match (key.as_str(), value) {
+            ("Slot", Tag::Byte(stored)) => slot = usize::try_from(*stored).ok(),
+            ("id", Tag::String(stored)) => id = Some(stored.as_str()),
+            ("count", Tag::Int(stored)) => {
+                count = Some(*stored).filter(|count| (1..=99).contains(count))
+            }
+            _ => return None,
+        }
+    }
+    Some((slot?, id?, count?))
 }
 
 /// The first slot of `order` (restricted to `0..size`) that holds a stack, with that stack as a
@@ -662,10 +757,21 @@ fn network_safe(stack: ItemStack) -> ItemStack {
 /// Vanilla `ContainerHelper.loadAllItems`: the `Items` list of a block entity, as a viewer can
 /// be sent it (components without a network form are left off).
 pub(super) fn load_items(entity: Option<&BlockEntity>) -> Vec<ItemStack> {
-    load_items_raw(entity)
-        .into_iter()
-        .map(network_safe)
-        .collect()
+    load_first_items(entity, SIZE)
+}
+
+/// The first `size` slots of [`load_items`].
+pub(super) fn load_first_items(entity: Option<&BlockEntity>, size: usize) -> Vec<ItemStack> {
+    let mut items = entity.map_or_else(
+        || vec![ItemStack::empty(); size],
+        |entity| items_of(&entity.data, size),
+    );
+    for stack in &mut items {
+        if !stack.components.is_empty() {
+            *stack = network_safe(std::mem::replace(stack, ItemStack::empty()));
+        }
+    }
+    items
 }
 
 /// The stored items exactly as saved, including components with no network form.

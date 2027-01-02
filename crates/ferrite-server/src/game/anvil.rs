@@ -242,6 +242,8 @@ struct CacheShard {
     /// Counts every block or block-entity write to a chunk of this shard (see
     /// [`AnvilChunkSource::mutation_epoch`]).
     mutations: u64,
+    /// How many of them hoppers made by moving items (see [`HopperMoves`]).
+    moves: u64,
     /// Chunks a region holds (a player's view, `/forceload`, a transfer under way), with the
     /// number of holders. They are never evicted.
     in_use: FxMap<(i32, i32), u32>,
@@ -253,6 +255,7 @@ impl CacheShard {
             dirty: FxMap::default(),
             pending_relight: FxSet::default(),
             mutations: 0,
+            moves: 0,
             in_use: FxMap::default(),
         }
     }
@@ -473,6 +476,12 @@ impl AnvilChunkSource {
     /// in between, which lets idle hoppers skip their container scans.
     pub fn mutation_epoch(&self, cx: i32, cz: i32) -> u64 {
         self.shard(cx, cz).read().mutations
+    }
+    /// [`Self::mutation_epoch`] without what hoppers moved: while it stays the same, nobody but
+    /// them wrote to the chunk.
+    pub(super) fn foreign_epoch(&self, cx: i32, cz: i32) -> u64 {
+        let shard = self.shard(cx, cz).read();
+        shard.mutations - shard.moves
     }
     fn shard(&self, x: i32, z: i32) -> &parking_lot::RwLock<CacheShard> {
         &self.shards[shard_index(x, z)].0
@@ -1955,7 +1964,9 @@ impl AnvilChunkSource {
     /// [`Self::update_block_entity`] for hoppers and the containers they fill, many times a
     /// second: the block entity is changed where it is, without a copy of its items.
     ///
-    /// `f` has to leave the block entity as it was when it reports no change.
+    /// `f` has to leave the block entity as it was when it reports no change, and may not turn it
+    /// into one of another kind: [`Self::block_entity_rev`] only tells of new and removed ones
+    /// here, so that regions need not list theirs again for each item that moves.
     pub(super) fn edit_block_entity<R>(
         &self,
         x: i32,
@@ -1975,6 +1986,7 @@ impl AnvilChunkSource {
         };
         // Moves the chunk, without a copy of what it holds, when a cache still points to it.
         let chunk = Arc::make_mut(&mut dirty.chunk);
+        let known = chunk.block_entities.len();
         let (changed, result) = if let Some(place) = chunk.block_entities.get_mut(&local) {
             let empty = ferrite_world::BlockEntity {
                 type_id: place.type_id,
@@ -1995,12 +2007,15 @@ impl AnvilChunkSource {
             }
             outcome
         };
+        let listed = chunk.block_entities.len() == known;
         if changed {
             dirty.frame = None;
             dirty.version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
             drop(shard);
-            self.block_entity_rev.fetch_add(1, Ordering::Release);
+            if !listed {
+                self.block_entity_rev.fetch_add(1, Ordering::Release);
+            }
         }
         Ok(result)
     }
@@ -3932,9 +3947,32 @@ fn encode_column_packet(
         Ok(shared_frame_only(encoder, &packet))
     })
 }
+thread_local! {
+    /// Whether this thread holds a [`HopperMoves`].
+    static HOPPER_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, what this thread writes to blocks is items that hoppers move, and
+/// [`AnvilChunkSource::foreign_epoch`] leaves it out.
+pub(super) struct HopperMoves(());
+
+impl HopperMoves {
+    pub(super) fn begin() -> Self {
+        HOPPER_MOVES.set(true);
+        Self(())
+    }
+}
+
+impl Drop for HopperMoves {
+    fn drop(&mut self) {
+        HOPPER_MOVES.set(false);
+    }
+}
+
 /// Drop any cached packet for chunk `(x, z)` in O(1) after a block or light change.
 fn invalidate(shard: &mut CacheShard, pending: &AtomicUsize, stats: &Stats, x: i32, z: i32) {
     shard.mutations += 1;
+    shard.moves += u64::from(HOPPER_MOVES.get());
     let removed = shard.entries.remove(&(x, z));
     if matches!(removed, Some(Entry::Pending { .. })) {
         pending.fetch_sub(1, Ordering::Release);
@@ -5005,6 +5043,7 @@ mod tests {
         // An edit in place reaches the viewer as well, and can add, change and remove.
         for text in ["third", "fourth"] {
             let before = ready(&source, 0, 0, 0).await;
+            let rev = source.block_entity_rev();
             source
                 .edit_block_entity(pos[0], pos[1], pos[2], |slot| {
                     *slot = Some(sign_entity(pos, text));
@@ -5014,6 +5053,8 @@ mod tests {
             assert_ne!(&*before, &*ready(&source, 0, 0, 0).await, "{text}");
             let stored = source.block_entity(pos[0], pos[1], pos[2]);
             assert_eq!(stored, Some(sign_entity(pos, text)));
+            // Only the first one is new to those who keep lists.
+            assert_eq!(source.block_entity_rev() == rev, text == "fourth");
         }
         source
             .edit_block_entity(pos[0], pos[1], pos[2], |slot| (slot.take().is_some(), ()))

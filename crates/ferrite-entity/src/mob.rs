@@ -3695,6 +3695,12 @@ pub fn check_despawn(
     check_despawn_with_nearest_sqr(store, key, nearest, peaceful, rng)
 }
 
+/// How far from every player a mob goes at once (`MobCategory.getDespawnDistance`).
+pub(crate) fn despawn_distance(kind: MobKind) -> f64 {
+    crate::natural::category_of(kind)
+        .map_or(DESPAWN_DISTANCE, crate::natural::Category::despawn_distance)
+}
+
 /// Same as [`check_despawn`], using a precomputed squared distance to the nearest player
 /// (allowing spatial-grid acceleration when hundreds of players are online).
 pub fn check_despawn_with_nearest_sqr(
@@ -3724,8 +3730,7 @@ pub fn check_despawn_with_nearest_sqr(
         return false;
     }
     let no_despawn = NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE;
-    let despawn = crate::natural::category_of(mob.kind)
-        .map_or(DESPAWN_DISTANCE, crate::natural::Category::despawn_distance);
+    let despawn = despawn_distance(mob.kind);
     if nearest > despawn * despawn {
         return remove(store, key);
     }

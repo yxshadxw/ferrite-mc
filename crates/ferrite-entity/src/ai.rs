@@ -1046,6 +1046,9 @@ struct TargetGrid {
     width: i32,
     height: i32,
     dense_mode: bool,
+    /// The lowest and the highest player.
+    min_y: f64,
+    max_y: f64,
 }
 
 impl TargetGrid {
@@ -1073,7 +1076,11 @@ impl TargetGrid {
         let mut max_cx = i32::MIN;
         let mut min_cz = i32::MAX;
         let mut max_cz = i32::MIN;
+        self.min_y = f64::INFINITY;
+        self.max_y = f64::NEG_INFINITY;
         for t in players {
+            self.min_y = self.min_y.min(t.pos.y);
+            self.max_y = self.max_y.max(t.pos.y);
             let cx = (t.pos.x.floor_i32()) >> 4;
             let cz = (t.pos.z.floor_i32()) >> 4;
             min_cx = min_cx.min(cx);
@@ -1208,17 +1215,20 @@ impl TargetGrid {
         look_at_point(pos, eye_height, target, d2.sqrt())
     }
 
-    /// Returns the squared 3D distance to the nearest player for despawn checks.
-    /// Fast-paths when any player is within the 32-block safe radius so dense worlds skip
-    /// scanning distant chunks.
-    fn nearest_despawn_dist_sqr(&self, players: &[Target], pos: Vec3) -> f64 {
+    /// The squared distance to a player as despawning asks for it: of one within the 32 blocks in
+    /// which a mob stays, else of one within `far`, where it may go by chance, else of the nearest.
+    /// Which of the three holds is all that counts, so the search ends with the first that fits.
+    fn nearest_despawn_dist_sqr(&self, players: &[Target], pos: Vec3, far: f64) -> f64 {
         if self.by_uuid.is_empty() {
             return f64::INFINITY;
         }
         const SAFE_R: f64 = 32.0;
         const SAFE_R_SQ: f64 = SAFE_R * SAFE_R;
         const MAX_R: f64 = 128.0;
+        let far = far * far;
         let mut best = f64::INFINITY;
+        // All players may be too far above, as for the mobs of a cave.
+        let above_or_below = pos.y < self.min_y - SAFE_R || pos.y > self.max_y + SAFE_R;
         let min_cx = ((pos.x - SAFE_R).floor_i32()) >> 4;
         let max_cx = ((pos.x + SAFE_R).floor_i32()) >> 4;
         let min_cz = ((pos.z - SAFE_R).floor_i32()) >> 4;
@@ -1234,7 +1244,7 @@ impl TargetGrid {
                     let dy = p.y - pos.y;
                     let dz = p.z - pos.z;
                     let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < SAFE_R_SQ {
+                    if d2 < SAFE_R_SQ || above_or_below && d2 <= far {
                         return d2;
                     }
                     if d2 < best {
@@ -1242,6 +1252,9 @@ impl TargetGrid {
                     }
                 }
             }
+        }
+        if best <= far {
+            return best;
         }
         // No player within the safe radius. A linear scan is cheaper than probing the ~260
         // remaining grid cells for typical player counts; keep the grid for very large servers.
@@ -1252,6 +1265,9 @@ impl TargetGrid {
                 let dy = p.y - pos.y;
                 let dz = p.z - pos.z;
                 let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 <= far {
+                    return d2;
+                }
                 if d2 < best {
                     best = d2;
                 }
@@ -5877,7 +5893,8 @@ pub fn tick_full_with_scratch(
                 mob::check_despawn_with_nearest_sqr(store, key, 0.0, true, rng);
             } else if all_grid.active {
                 let at = store.pos(key).unwrap_or_default();
-                let nearest = all_grid.nearest_despawn_dist_sqr(players, at);
+                let far = mob::state(store, key).map_or(0.0, |mob| mob::despawn_distance(mob.kind));
+                let nearest = all_grid.nearest_despawn_dist_sqr(players, at, far);
                 mob::check_despawn_with_nearest_sqr(store, key, nearest, false, rng);
             } else {
                 mob::check_despawn(store, key, player_positions.as_slice(), false, rng);

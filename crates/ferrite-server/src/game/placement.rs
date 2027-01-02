@@ -7,7 +7,7 @@ use ferrite_math::Direction;
 use super::blocks::{property, with_props};
 use super::neighbors::{
     BlockWorld, SIDES, block_name, can_survive, clockwise, direction_key, direction_of,
-    face_supports_multiface, full_block, full_face, placed_shape, sturdy, tagged, tip_shape,
+    face_supports_multiface, full_block, full_face, placed_shape, sturdy, tip_shape,
 };
 
 /// `UseOnContext`: the click on a block and the player behind it.
@@ -219,6 +219,10 @@ fn is_multiface(block: &str) -> bool {
 }
 
 /// The base of a door, plant or slab that has a second cell above it.
+fn tagged(tag: &str, block: &str) -> bool {
+    ferrite_data::tags::contains("block", tag, block)
+}
+
 fn is_tall(block: &str) -> bool {
     tagged("doors", block)
         || matches!(
