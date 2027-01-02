@@ -30,6 +30,9 @@ from cases import CASES  # noqa: E402
 from servers import ROOT  # noqa: E402
 
 KINDS = ("blocks", "entities", "containers")
+# How far a place and a motion may be apart. `--loose` allows for an item that came to rest a few ticks
+# sooner or later: a slow one moves every fourth tick, and which that is hangs on its entity id.
+APART = [1e-9, 1e-7]
 
 
 def worker(kind, folder, program, shift, pipe):
@@ -108,7 +111,7 @@ def close(a, b):
             all(abs(x - y) < 0.02 for x, y in zip(a[key], b[key])) if key == "Rotation" else close(a[key], b[key])
             for key in a)
     if isinstance(a, float) and isinstance(b, float):
-        return abs(a - b) < 1e-9
+        return abs(a - b) < APART[0]
     if a == b:
         return True
     if isinstance(a, str) and isinstance(b, str) and a[:1] == b[:1] == "[":
@@ -116,7 +119,7 @@ def close(a, b):
             left, right = ([float(part.strip(" dfs")) for part in text.strip("[]").split(",")] for text in (a, b))
         except ValueError:
             return False
-        return len(left) == len(right) and all(abs(x - y) < 1e-7 for x, y in zip(left, right))
+        return len(left) == len(right) and all(abs(x - y) < APART[1] for x, y in zip(left, right))
     return False
 
 
@@ -248,9 +251,13 @@ def main():
     parser.add_argument("--seed", type=int, default=0, help="the first of the random structures")
     parser.add_argument("--count", type=int, default=arena.CELLS)
     parser.add_argument("--shrink", type=int, default=40, help="how many of a batch are made smaller")
+    parser.add_argument("--batch", type=int, default=arena.CELLS, help="boxes at once; fewer are quicker where many entities are")
+    parser.add_argument("--loose", action="store_true", help="allow for when an item comes to rest")
     parser.add_argument("--json")
     parser.add_argument("--show", type=int, metavar="TICKS", help="print the traces")
     options = parser.parse_args()
+    if options.loose:
+        APART[:] = 0.02, 0.006
     if options.what in ("entities", "scenes"):
         import entity_cases  # Before the servers start: it widens what is compared of an entity.
         known = entity_cases.HAND if options.what == "entities" else entity_cases.scenes(options.seed, options.count)
@@ -268,8 +275,8 @@ def main():
     try:
         started = time.time()
         same, differing = 0, []
-        for at in range(0, len(chosen), arena.CELLS):
-            part = chosen[at:at + arena.CELLS]
+        for at in range(0, len(chosen), options.batch):
+            part = chosen[at:at + options.batch]
             results = servers.run(part)
             if options.show is not None:
                 for index, case in enumerate(part):

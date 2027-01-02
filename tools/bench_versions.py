@@ -20,6 +20,7 @@ import argparse
 import csv
 import os
 import re
+import resource
 import shutil
 import statistics
 import subprocess
@@ -119,9 +120,10 @@ def compare(build, scenario, folder, bots):
                 raise RuntimeError("incomplete bot run: " + text[-300:])
             row = {"boot_s": boot, "join_p50_ms": float(join[2]), "join_p99_ms": float(join[3]), "peak_mib": peak,
                    "cpu_cores": cpu / wall, "cpu_s": cpu, "global_p99_worst_ms": max(one[1] for one in seen)}
-            if seen[-1][2] == seen[-1][2]:
-                row |= {"region_avg_worst_ms": max(one[2] for one in seen),
-                        "region_p99_worst_ms": max(one[3] for one in seen)}
+            regions = [one for one in seen if one[2] == one[2]]
+            if regions:  # 1.2.23 does not report them.
+                row |= {"region_avg_worst_ms": max(one[2] for one in regions),
+                        "region_p99_worst_ms": max(one[3] for one in regions)}
             return row
         finally:
             external_load.stop(server)
@@ -158,6 +160,8 @@ PARTS = {
 
 
 def measure(options):
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     builds = [(name, Path(path).resolve()) for name, _, path in (one.partition("=") for one in options.build)]
     bots = builds[-1][1] / "ferrite-bench"
     options.output.mkdir(parents=True, exist_ok=True)
